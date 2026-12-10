@@ -46,6 +46,7 @@ import (
 var commands = map[string]func(args []string) error{
 	"key":     keyCommand,
 	"admin":   adminCommand,
+	"smb":     smbCommand,
 	"backup":  backupCommand,
 	"restore": restoreCommand,
 	"service": serviceCommand,

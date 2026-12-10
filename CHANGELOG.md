@@ -14,6 +14,11 @@ before 1.0, minor versions may change behaviour.
   netdeploy agent.
 - The agent: disk selection, partitioning, image apply, OS drivers, WinRE,
   boot files and the UEFI boot order, with live progress and logs.
+- Optional SMB (`setup.exe`) install method: managed SMB targets (local path
+  or remote SMB), per-image background sync, Windows one-click host share
+  auto-creation, Linux `netdeployd smb create` Samba CLI helper, full
+  `windowsPE` unattend pass support, `setuperr.log` capture on failure, OS
+  driver injection, 2023 CA boot manager support, and UEFI boot order control.
 - Unattend templates with masked previews; local accounts, Active Directory
   join (online or offline), computer name patterns.
 

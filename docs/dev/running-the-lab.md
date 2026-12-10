@@ -16,8 +16,8 @@ Since Phase 2 step 2, network services come from the stored settings
 
 Offline commands (server stopped): `key export|import`, `backup`, `restore`,
 `admin reset-password`, `admin set-address -data <dir> <ip:port>` (where the
-admin web UI listens), and on Windows `service install|uninstall|start|stop`
-(ADR 0031).
+admin web UI listens), `smb create` (Linux Samba share + target helper,
+ADR 0037), and on Windows `service install|uninstall|start|stop` (ADR 0031).
 
 A fresh data directory starts with no interfaces, so nothing answers PXE until
 you add one.
@@ -1043,3 +1043,81 @@ boot prompt password.
    commands.
 9. Interactive installs: the deployment is **succeeded** as soon as the
    installer's boot commands are served; nothing tracks it after that.
+
+## SMB (`setup.exe`) Windows deployments (ADR 0037)
+
+Verifies the optional `installMethod: smb` route end-to-end on the Hyper-V lab
+(`nd-client-01` and optionally `nd-linux`).
+
+### 1. Share setup (Windows auto-create or Linux Samba)
+
+- **Windows host:** open **Settings → SMB Targets** → **Create share on this
+  host**. Pick `10.77.0.1` (`vEthernet (NetDeployLab)`), share name
+  `netdeploy-images`, default folder outside the data directory, username
+  `netdeploy-smb`, and generate a password. If `vEthernet (NetDeployLab)` is
+  `Public`, tick **Switch this network adapter to Private**. Save and click
+  **Test**: both server write and client read checks must pass.
+- **Linux host (`nd-linux`, `10.77.0.2`):** install Samba and run the CLI
+  helper with the service stopped:
+
+  ```bash
+  sudo apt install -y samba
+  sudo systemctl stop netdeploy
+  sudo netdeployd smb create -data /var/lib/netdeploy -name "Lab SMB" \
+    -share netdeploy-images -path /srv/netdeploy-share -user netdeploy-smb \
+    -host 10.77.0.2 -generate-password
+  sudo systemctl start netdeploy
+  ```
+
+  Confirm the target appears in **Settings → SMB Targets** with the **Managed**
+  badge and **Test** passes.
+
+### 2. Sync image and built-in `windowsPE` deploy
+
+1. Create (or copy) a Windows 11 profile, set **Install method** to
+   **SMB (`setup.exe`)**, pick the SMB target, and save. Watch the `smb.sync`
+   job complete and the image status become **Ready**.
+2. Run **Check** on the profile: no errors.
+3. Arm `nd-client-01` (or choose the profile from the boot prompt) and boot.
+4. Expect: the agent mounts the share (password never appears in logs), fetches
+   `unattend.xml?disk=<N>`, runs `setup.exe /noreboot`, injects OS drivers if
+   configured, updates the 2023 CA boot manager if configured, installs
+   unattend cleanup, sets the boot order, unmounts the share, reports
+   `succeeded`, and reboots into Windows OOBE/sign-in with the expected
+   computer name and accounts.
+
+### 3. Custom `windowsPE` deploy
+
+1. Copy the built-in unattend template, preview it in **SMB** mode, and add a
+   custom `<RunSynchronousCommand>` inside `<settings pass="windowsPE">` (for
+   example creating a marker file or logging a value) or customize the disk
+   layout. Save and attach the template to the SMB profile.
+2. Deploy `nd-client-01` and verify the custom `windowsPE` step ran during
+   Setup while `specialize` and `oobeSystem` still completed cleanly.
+
+### 4. Failure `setuperr.log` capture
+
+1. Trigger a `setup.exe` failure (for example, an invalid `<ProductKey>` or
+   invalid `<MetaData>` image index in a copied `windowsPE` template) and
+   deploy `nd-client-01`.
+2. Expect: the deployment transitions to `failed` with the non-zero exit code,
+   and the deployment log includes the captured tail of `setuperr.log` from
+   WinPE (`X:\$WINDOWS.~BT\Sources\Panther\setuperr.log` or the target
+   volume's `$WINDOWS.~BT\Sources\Panther\setuperr.log`).
+
+### 5. `network-first` boot order
+
+1. Set the SMB profile's **Boot order after deploy** to **Network first**,
+   deploy `nd-client-01`, and wait for `setup.exe` to finish and the agent to
+   reboot.
+2. Expect: after `setup.exe` writes its UEFI boot entry, the agent's
+   `finalizing` step re-applies `network-first`; on reboot the VM PXE/HTTP
+   boots first and (with no armed deployment and no key pressed at the boot
+   prompt) falls through to the installed Windows OS.
+
+### 6. Windows 11 24H2+ verification
+
+1. Test with a Windows 11 24H2 or newer ISO (such as 24H2/26H2) under WinPE.
+2. Verify that launching `setup.exe` from the mounted SMB share proceeds
+   unattended without triggering the Windows 11 24H2+ WDS deprecation dialog
+   noted in ADR 0022, and that `setup.exe` completes with exit code `0`.

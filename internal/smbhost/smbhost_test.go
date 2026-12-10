@@ -209,6 +209,13 @@ func TestAutoCreateHappyPathAndPublicNetworkWarning(t *testing.T) {
 		if calls[0].Stdin != secret+"\n" {
 			t.Fatal("expected password passed via stdin to user script")
 		}
+		fwCmd := strings.Join(calls[3].Args, " ")
+		if !strings.Contains(fwCmd, `^(Domain|Private)(,\s*(Domain|Private))*$`) {
+			t.Fatalf("firewall script must match only Domain/Private profiles (not Any/Public), got:\n%s", fwCmd)
+		}
+		if strings.Contains(fwCmd, "-notlike") {
+			t.Fatalf("firewall script must not use -notlike (which permits Profile=Any), got:\n%s", fwCmd)
+		}
 	})
 
 	t.Run("switches to private when SetInterfacePrivate is true", func(t *testing.T) {

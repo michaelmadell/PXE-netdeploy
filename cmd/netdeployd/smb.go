@@ -83,6 +83,13 @@ func smbCreate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w (stop the server first)", err)
 	}
+	// Restore ownership after lock.Release() runs (LIFO) on all exit paths,
+	// including errors, so root-owned lock/DB/key files are never left behind.
+	defer func() {
+		if err := smbhost.PreserveDataDirOwnership(*dataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not restore data directory ownership: %v\n", err)
+		}
+	}()
 	defer lock.Release()
 
 	ctx := context.Background()
@@ -102,10 +109,6 @@ func smbCreate(args []string) error {
 	target, err := recordManagedSmbTarget(ctx, *dataDir, *name, *user, pw, res)
 	if err != nil {
 		return err
-	}
-
-	if err := smbhost.PreserveDataDirOwnership(*dataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not restore data directory ownership: %v\n", err)
 	}
 
 	fmt.Printf("Created managed SMB target %q (%s)\n", target.Name, target.ID)

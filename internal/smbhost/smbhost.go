@@ -326,7 +326,7 @@ if ($null -ne $existing) {
 	// 4. Enable Windows Firewall SMB-In rule on Domain and Private profiles only.
 	fwScript := `$ErrorActionPreference = 'Stop'
 Get-NetFirewallRule -DisplayName 'File and Printer Sharing (SMB-In)' |
-    Where-Object { $_.Profile.ToString() -notlike '*Public*' } |
+    Where-Object { $_.Profile.ToString() -match '^(Domain|Private)(,\s*(Domain|Private))*$' } |
     Enable-NetFirewallRule
 `
 	if _, stderr, err := run(ctx, cmdRequest{

@@ -178,6 +178,16 @@ func installSMB(ctx context.Context, e Env, plan wire.Plan, target disk.Disk) er
 		return fmt.Errorf("%s: %w", wire.StageConfiguring, err)
 	}
 	e.Log.Info("located installed Windows volume", "drive", winLetter+":", "root", winRoot)
+	if e.AgentLog != "" {
+		defer func() {
+			dst := filepath.Join(winRoot, "Windows", "Temp", "netdeploy-agent.log")
+			if cerr := CopyFile(e.AgentLog, dst); cerr != nil {
+				e.Log.Warn("copy the agent log to the OS", "path", dst, "err", cerr)
+			} else {
+				e.Log.Info("the agent's log is on the target disk", "path", dst)
+			}
+		}()
+	}
 
 	// 5. Inject OS drivers via DISM.
 	if err := addDriversTo(ctx, e, plan, winRoot); err != nil {
@@ -200,41 +210,42 @@ func installSMB(ctx context.Context, e Env, plan wire.Plan, target disk.Disk) er
 	}
 	e.Report(wire.StageConfiguring, 100, "Configured")
 
-	// 7. For windows-uefi-ca-2023, assign a temporary ESP drive letter and run bcdboot /bootex.
+	// 7. Assign a temporary ESP drive letter so we can optionally write the
+	// 2023-CA boot manager and always read the real ESP partition GUID for
+	// UEFI boot order management and stale NVRAM cleanup.
 	e.Report(wire.StageFinalizing, 0, "Finalizing boot configuration")
-	var espLetter string
+	espLetter := pickESPLetter(smbLetter, winLetter)
+	assignScript := filepath.Join(e.Work, "esp-assign.txt")
+	removeScript := filepath.Join(e.Work, "esp-remove.txt")
+	if err := os.MkdirAll(e.Work, 0o755); err != nil {
+		return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
+	}
+	assignContent := fmt.Sprintf("select disk %d\r\nselect partition 1\r\nassign letter=%s\r\nexit\r\n", target.Number, espLetter)
+	removeContent := fmt.Sprintf("select disk %d\r\nselect partition 1\r\nremove letter=%s\r\nexit\r\n", target.Number, espLetter)
+	if err := os.WriteFile(assignScript, []byte(assignContent), 0o644); err != nil {
+		return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
+	}
+	if err := os.WriteFile(removeScript, []byte(removeContent), 0o644); err != nil {
+		return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
+	}
+	if _, err := e.run(ctx, "diskpart.exe", "/s", assignScript); err != nil {
+		return fmt.Errorf("%s: assign temporary ESP letter %s: %w", wire.StageFinalizing, espLetter, err)
+	}
+	defer func() {
+		rmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, rerr := e.Run.Run(rmCtx, "diskpart.exe", "/s", removeScript); rerr != nil {
+			e.Log.Warn("remove temporary ESP drive letter", "letter", espLetter, "err", rerr)
+		}
+	}()
 	if plan.BootManager == "windows-uefi-ca-2023" {
-		espLetter = pickESPLetter(smbLetter, winLetter)
-		assignScript := filepath.Join(e.Work, "esp-assign.txt")
-		removeScript := filepath.Join(e.Work, "esp-remove.txt")
-		if err := os.MkdirAll(e.Work, 0o755); err != nil {
-			return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
-		}
-		assignContent := fmt.Sprintf("select disk %d\r\nselect partition 1\r\nassign letter=%s\r\nexit\r\n", target.Number, espLetter)
-		removeContent := fmt.Sprintf("select disk %d\r\nselect partition 1\r\nremove letter=%s\r\nexit\r\n", target.Number, espLetter)
-		if err := os.WriteFile(assignScript, []byte(assignContent), 0o644); err != nil {
-			return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
-		}
-		if err := os.WriteFile(removeScript, []byte(removeContent), 0o644); err != nil {
-			return fmt.Errorf("%s: %w", wire.StageFinalizing, err)
-		}
-		if _, err := e.run(ctx, "diskpart.exe", "/s", assignScript); err != nil {
-			return fmt.Errorf("%s: assign temporary ESP letter %s: %w", wire.StageFinalizing, espLetter, err)
-		}
-		defer func() {
-			rmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, rerr := e.Run.Run(rmCtx, "diskpart.exe", "/s", removeScript); rerr != nil {
-				e.Log.Warn("remove temporary ESP drive letter", "letter", espLetter, "err", rerr)
-			}
-		}()
 		winDir := filepath.Join(winRoot, "Windows")
 		if _, err := e.run(ctx, "bcdboot.exe", winDir, "/s", espLetter+":", "/f", "UEFI", "/bootex"); err != nil {
 			return fmt.Errorf("%s: bcdboot /bootex: %w", wire.StageFinalizing, err)
 		}
 	}
 
-	// 8. Apply firmware bootOrderAfterDeploy.
+	// 8. Apply firmware bootOrderAfterDeploy and remove stale NVRAM entries.
 	e.Report(wire.StageFinalizing, 60, "Applying boot order")
 	applySMBBootOrder(e, plan, espLetter)
 	e.Report(wire.StageFinalizing, 100, "Finalized")
@@ -346,20 +357,39 @@ func applySMBBootOrder(e Env, plan wire.Plan, espLetter string) {
 		return
 	}
 
+	volPart := e.VolumePartition
+	if volPart == nil {
+		volPart = firmware.VolumePartition
+	}
+	presentFn := e.PresentGUIDs
+	if presentFn == nil {
+		presentFn = func() map[firmware.GUID]bool {
+			out := map[firmware.GUID]bool{}
+			for g := range disk.PresentGUIDs(disk.List()) {
+				out[firmware.GUID(g)] = true
+			}
+			return out
+		}
+	}
+
 	var diskEntry *firmware.Entry
 	if espLetter != "" {
-		if p, perr := firmware.VolumePartition(espLetter); perr == nil {
+		if p, perr := volPart(espLetter); perr == nil {
+			e.Log.Info("system partition", "number", p.Number, "guid", p.GUID.String(), "start_lba", p.StartLBA, "size_lba", p.SizeLBA)
 			if entry, created, eerr := firmware.EnsureDiskEntry(v, "Windows Boot Manager", p, smbBootManagerFile); eerr == nil {
 				e.Log.Info("boot entry for the installed system", "entry", entry.Detail(), "created", created)
 				diskEntry = &entry
 			} else {
 				e.Log.Warn("boot order: ensure disk entry", "err", eerr)
 			}
+		} else {
+			e.Log.Warn("boot order: read the system partition", "letter", espLetter, "err", perr)
 		}
 	}
+	present := presentFn()
 	if diskEntry == nil {
 		if entries, eerr := firmware.Entries(v); eerr == nil {
-			if entry, ok := firmware.LocalDisk(entries, nil); ok {
+			if entry, ok := firmware.LocalDisk(entries, present); ok {
 				diskEntry = &entry
 			}
 		}
@@ -372,6 +402,21 @@ func applySMBBootOrder(e Env, plan wire.Plan, espLetter string) {
 	if plan.BootOrderAfterDeploy == "network-first" {
 		if _, err := firmware.NetworkFirst(v); err != nil {
 			e.Log.Warn("boot order: network first", "err", err)
+		}
+	}
+	if len(e.Wiped) > 0 {
+		gone := map[firmware.GUID]bool{}
+		for _, g := range e.Wiped {
+			if !present[firmware.GUID(g)] {
+				gone[firmware.GUID(g)] = true
+			}
+		}
+		removed, rerr := firmware.RemoveStale(v, gone)
+		for _, rem := range removed {
+			e.Log.Info("removed a stale boot entry", "entry", rem.Detail())
+		}
+		if rerr != nil {
+			e.Log.Warn("boot order: remove stale entries", "err", rerr)
 		}
 	}
 }

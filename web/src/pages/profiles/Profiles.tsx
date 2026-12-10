@@ -43,8 +43,8 @@ const codes: Record<string, string> = {
   unknown_unattend_template: "That unattend template no longer exists.",
   template_identity_mismatch: "The unattend template doesn’t handle these accounts. Choose another template, or change what it handles.",
   unknown_smb_target: "That SMB target no longer exists.",
-  smb_target_required: "Choose an SMB target for SMB installs.",
-  smb_setup_missing: "That Windows image has no setup.exe, so it can’t be installed over SMB.",
+  missing_smb_target: "Choose an SMB target for SMB installs.",
+  missing_setup_exe: "That Windows image has no setup.exe, so it can’t be installed over SMB.",
 };
 const message = (e: unknown) => (e instanceof ApiError && codes[e.code]) || errorMessage(e);
 
@@ -616,7 +616,7 @@ function ProfileForm({
                 )}
               </div>
             )}
-            {syncImage.isError && <Alert tone="error">{errorMessage(syncImage.error)}</Alert>}
+            {syncImage.isError && <Alert tone="error">{message(syncImage.error)}</Alert>}
             {selectedTarget && installImageId && syncedImage?.status !== "ready" && (
               <p className="text-xs text-muted-foreground">
                 Saving an SMB profile also queues an image sync automatically if the image is not yet ready on the target.

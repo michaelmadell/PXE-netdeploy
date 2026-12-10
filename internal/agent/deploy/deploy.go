@@ -92,6 +92,18 @@ type Env struct {
 	Drive func(letter string) string
 	// Firmware opens UEFI firmware variables (nil uses firmware.Open).
 	Firmware func() (firmware.Vars, error)
+	// VolumePartition reads the GPT partition backing a drive letter (nil uses
+	// firmware.VolumePartition).
+	VolumePartition func(letter string) (firmware.Partition, error)
+	// PresentGUIDs returns the GPT partition GUIDs currently present on disks
+	// (nil reads disk.List()).
+	PresentGUIDs func() map[firmware.GUID]bool
+	// Wiped lists GPT partition GUIDs that existed on the target disk before
+	// installation; stale UEFI boot entries pointing to them are removed.
+	Wiped [][16]byte
+	// AgentLog is the path to the agent's log file to copy onto the installed
+	// Windows volume (e.g. <winRoot>\Windows\Temp\netdeploy-agent.log).
+	AgentLog string
 	// Stop ends when the server cancels the deployment (ADR 0026): the
 	// command in progress finishes, nothing new starts, and the agent's own
 	// transfers stop at once. Nil: never.

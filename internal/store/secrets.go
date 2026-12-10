@@ -196,6 +196,10 @@ func (s *Store) DeleteSecret(ctx context.Context, id string) error {
 			quoted, quoted).Scan(&name); err == nil {
 			return fmt.Errorf("%w: profile %q uses it", ErrSecretInUse, name)
 		}
+		if err := t.QueryRowContext(ctx, `SELECT name FROM smb_targets WHERE credential_secret_id = ? OR write_credential_secret_id = ? LIMIT 1`,
+			id, id).Scan(&name); err == nil {
+			return fmt.Errorf("%w: SMB target %q uses it", ErrSecretInUse, name)
+		}
 		_, err := t.ExecContext(ctx, `DELETE FROM secrets WHERE id = ?`, id)
 		return err
 	})

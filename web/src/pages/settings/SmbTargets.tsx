@@ -20,7 +20,7 @@ type SmbHostAddress = Schemas["SmbHostAddress"];
 
 const errorCodes: Record<string, string> = {
   smb_target_in_use: "One or more profiles still use this SMB target. Change or delete those profiles first.",
-  name_taken: "Another SMB target already has this name.",
+  smb_target_exists: "Another SMB target already has this name.",
   unsupported_host: "Automatic share creation is only available when netdeployd runs elevated on Windows.",
 };
 const smbError = (e: unknown) => (e instanceof ApiError && errorCodes[e.code]) || errorMessage(e);
@@ -103,6 +103,7 @@ export function SmbTargetsSection() {
   const [autoCreateWarnings, setAutoCreateWarnings] = useState<string[]>([]);
 
   const smbCap = capabilities.data?.smb;
+  const hostOs = capabilities.data?.hostOs;
   const canAutoCreate = smbCap?.canAutoCreate === true;
 
   const refresh = () => {
@@ -214,7 +215,9 @@ export function SmbTargetsSection() {
             <p className="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
               {canAutoCreate
                 ? "Create a managed share on this Windows host in one step, or connect an existing Windows or Samba share."
-                : "Connect an existing Windows or Samba share, or use the Samba helper below to create one on this host."}
+                : hostOs === "windows"
+                  ? "Connect an existing Windows or Samba share, or run netdeployd elevated to create one on this host."
+                  : "Connect an existing Windows or Samba share, or use the Samba helper below to create one on this host."}
             </p>
             <div className="mt-4 flex flex-wrap justify-center gap-2">{headerActions}</div>
           </div>
@@ -319,7 +322,12 @@ export function SmbTargetsSection() {
         )}
       </Section>
 
-      {!capabilities.isPending && !canAutoCreate && <LinuxSambaHelper smbCap={smbCap} />}
+      {!capabilities.isPending && !canAutoCreate && hostOs === "windows" && smbCap?.autoCreateReason && (
+        <Alert tone="info" title="Automatic share creation unavailable">
+          {smbCap.autoCreateReason}
+        </Alert>
+      )}
+      {!capabilities.isPending && !canAutoCreate && hostOs !== "windows" && <LinuxSambaHelper smbCap={smbCap} />}
 
       <Dialog
         wide

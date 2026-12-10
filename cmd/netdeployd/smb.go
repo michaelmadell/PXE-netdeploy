@@ -93,6 +93,16 @@ func smbCreate(args []string) error {
 	defer lock.Release()
 
 	ctx := context.Background()
+	targetName := strings.TrimSpace(*name)
+	st, err := store.Open(ctx, *dataDir, store.Options{})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := checkSmbTargetNameAvailable(ctx, st, targetName); err != nil {
+		return err
+	}
+
 	res, err := smbhost.CreateLinuxSamba(ctx, smbhost.LinuxCreateRequest{
 		DataDir:     *dataDir,
 		ShareName:   *shareName,
@@ -106,7 +116,7 @@ func smbCreate(args []string) error {
 		return err
 	}
 
-	target, err := recordManagedSmbTarget(ctx, *dataDir, *name, *user, pw, res)
+	target, err := recordManagedSmbTarget(ctx, st, *dataDir, targetName, *user, pw, res)
 	if err != nil {
 		return err
 	}
@@ -124,13 +134,20 @@ func smbCreate(args []string) error {
 	return nil
 }
 
-func recordManagedSmbTarget(ctx context.Context, dataDir, name, username, password string, res smbhost.CreateResult) (store.SmbTarget, error) {
-	st, err := store.Open(ctx, dataDir, store.Options{})
+func checkSmbTargetNameAvailable(ctx context.Context, st *store.Store, name string) error {
+	existing, err := st.ListSmbTargets(ctx)
 	if err != nil {
-		return store.SmbTarget{}, err
+		return fmt.Errorf("smb create: check existing SMB targets: %w", err)
 	}
-	defer st.Close()
+	for _, t := range existing {
+		if t.Name == name {
+			return fmt.Errorf("smb create: an SMB target named %q already exists", name)
+		}
+	}
+	return nil
+}
 
+func recordManagedSmbTarget(ctx context.Context, st *store.Store, dataDir, name, username, password string, res smbhost.CreateResult) (store.SmbTarget, error) {
 	vault := secrets.NewVault(st, secrets.NewKeys(dataDir))
 	hint := username
 	sec, err := vault.Create(
@@ -155,6 +172,7 @@ func recordManagedSmbTarget(ctx context.Context, dataDir, name, username, passwo
 		Managed:            true,
 	})
 	if err != nil {
+		_ = st.DeleteSecret(ctx, sec.ID)
 		return store.SmbTarget{}, fmt.Errorf("smb create: create SMB target: %w", err)
 	}
 	return target, nil

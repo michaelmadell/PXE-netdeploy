@@ -71,6 +71,26 @@ func TestValidateCreateRequestRejectsDataDirAndBadNames(t *testing.T) {
 			mod:  func(r *CreateRequest) { r.Password = "short7!" },
 		},
 		{
+			name: "password contains LF",
+			mod:  func(r *CreateRequest) { r.Password = "Sup3rSecret!\nExtra" },
+		},
+		{
+			name: "password contains CR",
+			mod:  func(r *CreateRequest) { r.Password = "Sup3rSecret!\rExtra" },
+		},
+		{
+			name: "localPath contains LF",
+			mod:  func(r *CreateRequest) { r.LocalPath = sibling + "\ninjected" },
+		},
+		{
+			name: "localPath contains CR",
+			mod:  func(r *CreateRequest) { r.LocalPath = sibling + "\rinjected" },
+		},
+		{
+			name: "relative localPath",
+			mod:  func(r *CreateRequest) { r.LocalPath = "relative/share" },
+		},
+		{
 			name: "empty hostAddress",
 			mod:  func(r *CreateRequest) { r.HostAddress = "" },
 		},
@@ -188,7 +208,7 @@ func TestAutoCreateHappyPathAndPublicNetworkWarning(t *testing.T) {
 		res, err := autoCreateWithRunner(context.Background(), CreateRequest{
 			DataDir:             dataDir,
 			ShareName:           "netdeploy-images",
-			LocalPath:           shareDir,
+			LocalPath:           shareDir + string(filepath.Separator),
 			HostAddress:         "10.77.0.1",
 			Username:            "netdeploy-smb",
 			Password:            secret,
@@ -196,6 +216,9 @@ func TestAutoCreateHappyPathAndPublicNetworkWarning(t *testing.T) {
 		}, runner, hostAddrs)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.LocalPath != filepath.Clean(shareDir) {
+			t.Fatalf("LocalPath = %q, want cleaned %q", res.LocalPath, filepath.Clean(shareDir))
 		}
 		if res.UNCPath != `\\10.77.0.1\netdeploy-images` {
 			t.Fatalf("unexpected UNCPath: %q", res.UNCPath)

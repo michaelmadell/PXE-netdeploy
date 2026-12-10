@@ -231,3 +231,50 @@ func TestSmbTargetsCRUDAndSyncState(t *testing.T) {
 		t.Fatalf("second DeleteSmbTarget = %v, want ErrNotFound", err)
 	}
 }
+
+func TestDeleteSecretInUseBySmbTarget(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+
+	mkSecret := func(name string) Secret {
+		t.Helper()
+		sec, err := s.CreateSecret(ctx, NewSecret{
+			Name:           name,
+			Kind:           "share-credential",
+			KeyFingerprint: hash('s'),
+			Seal:           func(string, int64) ([]byte, error) { return []byte("sealed"), nil },
+		})
+		if err != nil {
+			t.Fatalf("CreateSecret(%s): %v", name, err)
+		}
+		return sec
+	}
+
+	readSec := mkSecret("smb-read")
+	writeSec := mkSecret("smb-write")
+
+	target, err := s.CreateSmbTarget(ctx, SmbTarget{
+		Name:                    "Protected Share",
+		UNCPath:                 `\\10.77.0.1\protected`,
+		CredentialSecretID:      &readSec.ID,
+		WriteCredentialSecretID: &writeSec.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateSmbTarget: %v", err)
+	}
+
+	for _, id := range []string{readSec.ID, writeSec.ID} {
+		if err := s.DeleteSecret(ctx, id); !errors.Is(err, ErrSecretInUse) {
+			t.Fatalf("DeleteSecret(%s) = %v, want ErrSecretInUse", id, err)
+		}
+	}
+
+	if err := s.DeleteSmbTarget(ctx, target.ID); err != nil {
+		t.Fatalf("DeleteSmbTarget: %v", err)
+	}
+	for _, id := range []string{readSec.ID, writeSec.ID} {
+		if err := s.DeleteSecret(ctx, id); err != nil {
+			t.Fatalf("DeleteSecret(%s) after target delete: %v", id, err)
+		}
+	}
+}

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/michaelmadell/pxe-netdeploy/internal/api"
 	"github.com/michaelmadell/pxe-netdeploy/internal/secrets"
@@ -43,6 +45,26 @@ func trimOptString(p *string) *string {
 	return &v
 }
 
+func (s *Server) forbiddenSmbLocalDirs() []string {
+	var dirs []string
+	if s.dataDir != "" {
+		dirs = append(dirs, s.dataDir)
+	}
+	if s.content != nil && s.content.Root() != "" {
+		dirs = append(dirs, s.content.Root())
+	}
+	return dirs
+}
+
+func cleanOptPath(p *string) *string {
+	v := trimOptString(p)
+	if v == nil {
+		return nil
+	}
+	c := filepath.Clean(*v)
+	return &c
+}
+
 func (s *Server) validateSmbTargetInput(ctx context.Context, b *api.SmbTargetInput) ([]fieldError, error) {
 	var fields []fieldError
 	name := strings.TrimSpace(b.Name)
@@ -51,6 +73,11 @@ func (s *Server) validateSmbTargetInput(ctx context.Context, b *api.SmbTargetInp
 	}
 	if _, _, _, err := smbclient.ParseUNC(strings.TrimSpace(b.UncPath)); err != nil {
 		fields = append(fields, fieldError{field: "uncPath", message: err.Error()})
+	}
+	if lp := trimOptString(b.LocalPath); lp != nil {
+		if err := smbhost.ValidateLocalPath(*lp, s.forbiddenSmbLocalDirs()...); err != nil {
+			fields = append(fields, fieldError{field: "localPath", message: strings.TrimPrefix(err.Error(), "smbhost: ")})
+		}
 	}
 	for _, ref := range []struct {
 		field string
@@ -151,7 +178,7 @@ func (s *Server) CreateSmbTarget(ctx context.Context, req api.CreateSmbTargetReq
 	t, err := s.store.CreateSmbTarget(ctx, store.SmbTarget{
 		Name:                    strings.TrimSpace(req.Body.Name),
 		UNCPath:                 strings.TrimSpace(req.Body.UncPath),
-		LocalPath:               trimOptString(req.Body.LocalPath),
+		LocalPath:               cleanOptPath(req.Body.LocalPath),
 		CredentialSecretID:      trimOptString(req.Body.CredentialSecretId),
 		WriteCredentialSecretID: trimOptString(req.Body.WriteCredentialSecretId),
 		Managed:                 false,
@@ -200,7 +227,7 @@ func (s *Server) ReplaceSmbTarget(ctx context.Context, req api.ReplaceSmbTargetR
 		ID:                      req.SmbTargetId,
 		Name:                    strings.TrimSpace(req.Body.Name),
 		UNCPath:                 strings.TrimSpace(req.Body.UncPath),
-		LocalPath:               trimOptString(req.Body.LocalPath),
+		LocalPath:               cleanOptPath(req.Body.LocalPath),
 		CredentialSecretID:      trimOptString(req.Body.CredentialSecretId),
 		WriteCredentialSecretID: trimOptString(req.Body.WriteCredentialSecretId),
 		Managed:                 cur.Managed,
@@ -450,6 +477,10 @@ func (s *Server) AutoCreateSmbTarget(ctx context.Context, req api.AutoCreateSmbT
 		return api.AutoCreateSmbTarget422ApplicationProblemPlusJSONResponse(unprocessable(fields)), nil
 	}
 
+	if s.vault == nil {
+		return nil, errors.New("secrets vault is unavailable")
+	}
+
 	// Check for duplicate target name before modifying OS state.
 	existing, err := s.store.ListSmbTargets(ctx)
 	if err != nil {
@@ -474,6 +505,12 @@ func (s *Server) AutoCreateSmbTarget(ctx context.Context, req api.AutoCreateSmbT
 		localPath = *lp
 	} else {
 		localPath = caps.DefaultSharePath
+	}
+	if localPath != "" {
+		if err := smbhost.ValidateLocalPath(localPath, s.forbiddenSmbLocalDirs()...); err != nil {
+			return api.AutoCreateSmbTarget422ApplicationProblemPlusJSONResponse(
+				unprocessable([]fieldError{{field: "localPath", message: strings.TrimPrefix(err.Error(), "smbhost: ")}})), nil
+		}
 	}
 	hostAddr := ""
 	if ha := trimOptString(b.HostAddress); ha != nil {
@@ -505,9 +542,6 @@ func (s *Server) AutoCreateSmbTarget(ctx context.Context, req api.AutoCreateSmbT
 			newProblem(http.StatusUnprocessableEntity, "auto_create_failed", "Failed to create SMB share", err.Error(), nil)), nil
 	}
 
-	if s.vault == nil {
-		return nil, errors.New("secrets vault is unavailable")
-	}
 	username := strings.TrimSpace(b.Username)
 	plain := secrets.Credential{Username: username, Password: b.Password}.Encode()
 	sec, err := s.vault.Create(ctx, name+" credentials", "Auto-created SMB share credential", string(api.SecretKindShareCredential), plain, &username)
@@ -524,12 +558,15 @@ func (s *Server) AutoCreateSmbTarget(ctx context.Context, req api.AutoCreateSmbT
 		CredentialSecretID: &secID,
 		Managed:            true,
 	})
-	if errors.Is(err, store.ErrConflict) {
-		return api.AutoCreateSmbTarget409ApplicationProblemPlusJSONResponse(
-			newProblem(http.StatusConflict, "smb_target_exists", "SMB target already exists",
-				fmt.Sprintf("An SMB target named %q already exists.", name), nil)), nil
-	}
 	if err != nil {
+		if derr := s.store.DeleteSecret(ctx, sec.ID); derr != nil {
+			slog.Warn("cleanup orphaned smb secret", "secret_id", sec.ID, "err", derr)
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return api.AutoCreateSmbTarget409ApplicationProblemPlusJSONResponse(
+				newProblem(http.StatusConflict, "smb_target_exists", "SMB target already exists",
+					fmt.Sprintf("An SMB target named %q already exists.", name), nil)), nil
+		}
 		return nil, err
 	}
 	apiTarget, err := s.smbTargetToAPI(ctx, target)
@@ -563,7 +600,10 @@ func (s *Server) cleanupSmbTargetImages(ctx context.Context, imageID string, tar
 			slog.Warn("resolve smb credentials for image cleanup", "target_id", tid, "image_id", imageID, "err", err)
 			continue
 		}
-		if err := s.smbSyncer.RemoveImage(bgCtx, t, writeCred, imageID); err != nil {
+		rmCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+		err = s.smbSyncer.RemoveImage(rmCtx, t, writeCred, imageID)
+		cancel()
+		if err != nil {
 			slog.Warn("remove synced image from smb target", "target_id", tid, "target_name", t.Name, "image_id", imageID, "err", err)
 		}
 	}

@@ -144,11 +144,21 @@ func TestInstallSMBHappyPathWithDriversAnd2023CA(t *testing.T) {
 		}
 	}
 
+	agentLogPath := filepath.Join(work, "agent.log")
+	if err := os.WriteFile(agentLogPath, []byte("agent log content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newESPGUID := firmware.GUID{1, 2, 3, 4}
+	staleGUID := firmware.GUID{9, 9, 9, 9}
+	newESPPart := firmware.Partition{Number: 1, StartLBA: 2048, SizeLBA: 532480, GUID: newESPGUID}
 	fwVars := fakeFirmwareVars{
 		"Boot0001":  makeNetLoadOption("EFI Network"),
-		"Boot0002":  firmware.LoadOption("Windows Boot Manager", firmware.Partition{Number: 1, StartLBA: 2048, SizeLBA: 532480, GUID: firmware.GUID{1, 2, 3}}, `\EFI\Microsoft\Boot\bootmgfw.efi`),
-		"BootOrder": encodeBootOrder(0x0001, 0x0002),
+		"Boot0002":  firmware.LoadOption("Windows Boot Manager", newESPPart, `\EFI\Microsoft\Boot\bootmgfw.efi`),
+		"Boot0003":  firmware.LoadOption("Windows Boot Manager", firmware.Partition{Number: 1, StartLBA: 2048, SizeLBA: 532480, GUID: staleGUID}, `\EFI\Microsoft\Boot\bootmgfw.efi`),
+		"BootOrder": encodeBootOrder(0x0001, 0x0003, 0x0002),
 	}
+	var gotVolPartLetter string
 
 	plan := wire.Plan{
 		DeploymentID:  "dep-smb-1",
@@ -174,13 +184,22 @@ func TestInstallSMBHappyPathWithDriversAnd2023CA(t *testing.T) {
 	}
 
 	env := Env{
-		Client: c,
-		Run:    runner,
-		Log:    logger,
-		Work:   work,
-		Drive:  drive,
+		Client:   c,
+		Run:      runner,
+		Log:      logger,
+		Work:     work,
+		Drive:    drive,
+		Wiped:    [][16]byte{staleGUID},
+		AgentLog: agentLogPath,
 		Firmware: func() (firmware.Vars, error) {
 			return fwVars, nil
+		},
+		VolumePartition: func(letter string) (firmware.Partition, error) {
+			gotVolPartLetter = letter
+			return newESPPart, nil
+		},
+		PresentGUIDs: func() map[firmware.GUID]bool {
+			return map[firmware.GUID]bool{newESPGUID: true}
 		},
 		Report: func(stage string, pct int, msg string) {
 			if len(stages) == 0 || stages[len(stages)-1] != stage {
@@ -218,15 +237,169 @@ func TestInstallSMBHappyPathWithDriversAnd2023CA(t *testing.T) {
 		t.Errorf("SetupComplete.cmd not written: %v", err)
 	}
 
-	// Verify firmware BootOrder updated to disk-first (Boot0002 before Boot0001).
+	// Verify VolumePartition read the temporary ESP letter.
+	if gotVolPartLetter != "S" {
+		t.Errorf("VolumePartition letter = %q, want %q", gotVolPartLetter, "S")
+	}
+
+	// Verify firmware BootOrder updated to disk-first and stale Boot0003 removed.
 	order := decodeBootOrder(fwVars["BootOrder"])
 	if len(order) != 2 || order[0] != 0x0002 || order[1] != 0x0001 {
 		t.Errorf("BootOrder = %x, want [0002 0001]", order)
+	}
+	if _, exists := fwVars["Boot0003"]; exists {
+		t.Errorf("stale Boot0003 was not removed")
+	}
+
+	// Verify agent.log was copied to the discovered Windows drive (C:), not W:.
+	copiedLog, err := os.ReadFile(filepath.Join(drive("C"), "Windows", "Temp", "netdeploy-agent.log"))
+	if err != nil {
+		t.Fatalf("agent.log not copied to discovered Windows drive: %v", err)
+	}
+	if string(copiedLog) != "agent log content\n" {
+		t.Errorf("copied agent.log = %q, want %q", string(copiedLog), "agent log content\n")
+	}
+	if _, err := os.Stat(filepath.Join(drive("W"), "Windows", "Temp", "netdeploy-agent.log")); err == nil {
+		t.Errorf("agent.log should not be copied to hardcoded W: in SMB mode")
 	}
 
 	// Verify password never appears in logs.
 	if strings.Contains(logBuf.String(), secretPass) {
 		t.Errorf("SMB password leaked in logs:\n%s", logBuf.String())
+	}
+}
+
+func TestInstallSMB2011CAMountsESPForBootOrderAndStaleCleanup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("<unattend/>"))
+	}))
+	defer srv.Close()
+
+	c, err := client.New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	drive := func(l string) string { return filepath.Join(root, l) }
+	work := t.TempDir()
+
+	agentLogPath := filepath.Join(work, "agent.log")
+	if err := os.WriteFile(agentLogPath, []byte("2011-ca-agent-log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &smbFakeRunner{}
+	runner.handler = func(ctx context.Context, name string, args ...string) (string, error) {
+		base := strings.ToLower(filepath.Base(name))
+		joined := strings.Join(args, " ")
+		switch {
+		case base == "net.exe" && strings.HasPrefix(joined, "use * "):
+			return "Drive Z: is now connected to \\\\10.77.0.1\\share.", nil
+		case strings.EqualFold(filepath.Base(name), "setup.exe"):
+			// Simulate setup.exe installing Windows onto D: (non-C:, non-W:).
+			sys32 := filepath.Join(drive("D"), "Windows", "System32")
+			if err := os.MkdirAll(sys32, 0o755); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(filepath.Join(sys32, "ntoskrnl.exe"), []byte("MZ"), 0o644); err != nil {
+				return "", err
+			}
+			return "", nil
+		default:
+			return "ok", nil
+		}
+	}
+
+	newESPGUID := firmware.GUID{0xAA, 0xBB, 0xCC, 0xDD}
+	staleGUID := firmware.GUID{0x11, 0x22, 0x33, 0x44}
+	newESPPart := firmware.Partition{Number: 1, StartLBA: 2048, SizeLBA: 532480, GUID: newESPGUID}
+	fwVars := fakeFirmwareVars{
+		"Boot0001":  makeNetLoadOption("EFI Network"),
+		"Boot0002":  firmware.LoadOption("Old Windows", firmware.Partition{Number: 1, StartLBA: 2048, SizeLBA: 532480, GUID: staleGUID}, `\EFI\Microsoft\Boot\bootmgfw.efi`),
+		"BootOrder": encodeBootOrder(0x0001, 0x0002),
+	}
+
+	var gotVolPartLetter string
+	plan := wire.Plan{
+		DeploymentID:  "dep-smb-2011",
+		InstallMethod: "smb",
+		UnattendURL:   strPtr("/agent/unattend"),
+		SMB: &struct {
+			UNCPath   *string `json:"uncPath,omitempty"`
+			Username  *string `json:"username"`
+			Password  *string `json:"password"`
+			SetupPath *string `json:"setupPath,omitempty"`
+		}{
+			UNCPath:   strPtr(`\\10.77.0.1\share`),
+			SetupPath: strPtr(`setup.exe`),
+		},
+		BootOrderAfterDeploy: "disk-first",
+		BootManager:          "windows-pca-2011",
+	}
+
+	env := Env{
+		Client:   c,
+		Run:      runner,
+		Log:      slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Work:     work,
+		Drive:    drive,
+		Wiped:    [][16]byte{staleGUID},
+		AgentLog: agentLogPath,
+		Firmware: func() (firmware.Vars, error) {
+			return fwVars, nil
+		},
+		VolumePartition: func(letter string) (firmware.Partition, error) {
+			gotVolPartLetter = letter
+			return newESPPart, nil
+		},
+		PresentGUIDs: func() map[firmware.GUID]bool {
+			return map[firmware.GUID]bool{newESPGUID: true}
+		},
+		Report: func(string, int, string) {},
+	}
+
+	if err := Install(context.Background(), env, plan, disk.Disk{Number: 0}); err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+
+	cmds := strings.Join(runner.cmds, "\n")
+	if !strings.Contains(cmds, "diskpart.exe /s "+filepath.Join(work, "esp-assign.txt")) {
+		t.Errorf("expected temporary ESP assign for windows-pca-2011 in:\n%s", cmds)
+	}
+	if !strings.Contains(cmds, "diskpart.exe /s "+filepath.Join(work, "esp-remove.txt")) {
+		t.Errorf("expected temporary ESP remove for windows-pca-2011 in:\n%s", cmds)
+	}
+	if strings.Contains(cmds, "bcdboot.exe") {
+		t.Errorf("did not expect bcdboot.exe for windows-pca-2011 in:\n%s", cmds)
+	}
+	if gotVolPartLetter != "S" {
+		t.Errorf("VolumePartition letter = %q, want %q", gotVolPartLetter, "S")
+	}
+
+	// EnsureDiskEntry created a new entry for newESPPart and placed it first; stale Boot0002 removed.
+	if _, exists := fwVars["Boot0002"]; exists {
+		t.Errorf("stale Boot0002 was not removed")
+	}
+	order := decodeBootOrder(fwVars["BootOrder"])
+	if len(order) != 2 || order[1] != 0x0001 {
+		t.Fatalf("BootOrder = %x, want [<new-disk-entry> 0001]", order)
+	}
+	entries, err := firmware.Entries(fwVars)
+	if err != nil {
+		t.Fatalf("firmware.Entries: %v", err)
+	}
+	if len(entries) == 0 || entries[0].Partition.GUID != newESPGUID {
+		t.Errorf("first boot entry GUID = %v, want %v", entries, newESPGUID)
+	}
+
+	// agent.log copied to D:\Windows\Temp\netdeploy-agent.log.
+	copiedLog, err := os.ReadFile(filepath.Join(drive("D"), "Windows", "Temp", "netdeploy-agent.log"))
+	if err != nil {
+		t.Fatalf("agent.log not copied to discovered Windows drive D: %v", err)
+	}
+	if string(copiedLog) != "2011-ca-agent-log\n" {
+		t.Errorf("copied agent.log = %q, want %q", string(copiedLog), "2011-ca-agent-log\n")
 	}
 }
 

@@ -450,3 +450,109 @@ func TestDeleteImageCleansUpSmbSyncRowsWhenShareOffline(t *testing.T) {
 		t.Fatalf("expected 0 smb_target_images rows after image delete, got %+v", rows)
 	}
 }
+
+func TestSmbTargetManualLocalPathValidation(t *testing.T) {
+	e := newSmbTestEnv(t, nil)
+	dataDir := e.srv.dataDir
+	contentDir := e.content.Root()
+	parentOfData := filepath.Dir(dataDir)
+
+	badPaths := []struct {
+		name string
+		path string
+	}{
+		{"relative path", "relative/share"},
+		{"newline in path", filepath.Join(t.TempDir(), "bad\npath")},
+		{"carriage return in path", filepath.Join(t.TempDir(), "bad\rpath")},
+		{"equals dataDir", dataDir},
+		{"inside dataDir", filepath.Join(dataDir, "sub")},
+		{"parent of dataDir", parentOfData},
+		{"equals contentRoot", contentDir},
+		{"inside contentRoot", filepath.Join(contentDir, "blobs")},
+	}
+	for _, tc := range badPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{
+				"name":                    "Target " + tc.name,
+				"uncPath":                 `\\127.0.0.1\share`,
+				"localPath":               tc.path,
+				"credentialSecretId":      nil,
+				"writeCredentialSecretId": nil,
+			})
+			rec, p := call(e.h, "POST", "/api/v1/smb-targets", string(body))
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("POST /smb-targets (%s): status = %d, want 422 (%v)", tc.name, rec.Code, p)
+			}
+		})
+	}
+}
+
+func TestAutoCreateSmbTargetVaultNilAndConflictCleanup(t *testing.T) {
+	t.Run("vault nil checked before autoCreate", func(t *testing.T) {
+		autoCreateCalled := false
+		shareDir := filepath.Join(t.TempDir(), "auto-share")
+		e := newSmbTestEnv(t, func(d *Deps) {
+			d.Vault = nil
+			d.SMBProbe = func(string) smbhost.Capabilities {
+				return smbhost.Capabilities{
+					CanAutoCreate:    true,
+					DefaultSharePath: shareDir,
+					HostAddresses:    []smbhost.HostAddress{{Address: "10.77.0.1"}},
+				}
+			}
+			d.SMBAutoCreate = func(context.Context, smbhost.CreateRequest) (smbhost.CreateResult, error) {
+				autoCreateCalled = true
+				return smbhost.CreateResult{}, nil
+			}
+		})
+		rec, _ := call(e.h, "POST", "/api/v1/smb-targets/auto-create",
+			`{"name":"No Vault","shareName":"share","username":"smbuser","password":"SuperSecretPassword!","hostAddress":null,"localPath":null}`)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+		if autoCreateCalled {
+			t.Fatal("SMBAutoCreate must not be called when vault is nil")
+		}
+	})
+
+	t.Run("cleans up secret if CreateSmbTarget conflicts", func(t *testing.T) {
+		ctx := context.Background()
+		shareDir := filepath.Join(t.TempDir(), "auto-share")
+		var env *smbTestEnv
+		env = newSmbTestEnv(t, func(d *Deps) {
+			d.SMBProbe = func(string) smbhost.Capabilities {
+				return smbhost.Capabilities{
+					CanAutoCreate:    true,
+					DefaultSharePath: shareDir,
+					HostAddresses:    []smbhost.HostAddress{{Address: "10.77.0.1"}},
+				}
+			}
+			d.SMBAutoCreate = func(ctx context.Context, req smbhost.CreateRequest) (smbhost.CreateResult, error) {
+				// Simulate a concurrent writer inserting the same target name
+				// after the initial pre-check passed.
+				if _, err := env.st.CreateSmbTarget(ctx, store.SmbTarget{
+					Name:    "Raced Share",
+					UNCPath: `\\10.77.0.1\other`,
+				}); err != nil {
+					return smbhost.CreateResult{}, err
+				}
+				return smbhost.CreateResult{
+					UNCPath:   `\\10.77.0.1\` + req.ShareName,
+					LocalPath: req.LocalPath,
+				}, nil
+			}
+		})
+		rec, p := call(env.h, "POST", "/api/v1/smb-targets/auto-create",
+			`{"name":"Raced Share","shareName":"share","username":"smbuser","password":"SuperSecretPassword!","hostAddress":null,"localPath":null}`)
+		if rec.Code != http.StatusConflict || p["code"] != "smb_target_exists" {
+			t.Fatalf("raced auto-create: status = %d %v, want 409 smb_target_exists", rec.Code, p)
+		}
+		n, err := env.st.CountSecrets(ctx)
+		if err != nil {
+			t.Fatalf("CountSecrets: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("CountSecrets = %d, want 0 (orphaned secret must be deleted)", n)
+		}
+	})
+}

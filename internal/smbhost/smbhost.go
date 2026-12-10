@@ -150,6 +150,31 @@ func isSameOrInside(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
+// ValidateLocalPath validates a share's local folder path: it must be non-empty,
+// contain no CR/LF characters, be absolute, and must not be equal to, inside, or
+// a parent of any of forbiddenDirs (such as netdeploy's data or content directory).
+func ValidateLocalPath(localPath string, forbiddenDirs ...string) error {
+	if strings.TrimSpace(localPath) == "" {
+		return errors.New("smbhost: localPath is required")
+	}
+	if strings.ContainsAny(localPath, "\r\n") {
+		return errors.New("smbhost: localPath must not contain CR or LF characters")
+	}
+	cleaned := filepath.Clean(localPath)
+	if !filepath.IsAbs(cleaned) {
+		return errors.New("smbhost: localPath must be an absolute path")
+	}
+	for _, dir := range forbiddenDirs {
+		if dir == "" {
+			continue
+		}
+		if isSameOrInside(dir, cleaned) || isSameOrInside(cleaned, dir) {
+			return errors.New("smbhost: share path must not be equal to, inside, or a parent of the netdeploy data or content directory")
+		}
+	}
+	return nil
+}
+
 func validateCommon(dataDir, shareName, localPath, hostAddress, username, password string) error {
 	if !safeNameRE.MatchString(shareName) {
 		return errors.New("smbhost: shareName must be 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit")
@@ -160,13 +185,11 @@ func validateCommon(dataDir, shareName, localPath, hostAddress, username, passwo
 	if len([]rune(password)) < minPasswordLen {
 		return fmt.Errorf("smbhost: password must be at least %d characters", minPasswordLen)
 	}
-	if strings.TrimSpace(localPath) == "" {
-		return errors.New("smbhost: localPath is required")
+	if strings.ContainsAny(password, "\r\n") {
+		return errors.New("smbhost: password must not contain CR or LF characters")
 	}
-	if dataDir != "" {
-		if isSameOrInside(dataDir, localPath) || isSameOrInside(localPath, dataDir) {
-			return errors.New("smbhost: share path must not be equal to, inside, or a parent of the netdeploy data directory")
-		}
+	if err := ValidateLocalPath(localPath, dataDir); err != nil {
+		return err
 	}
 	if !hostAddrRE.MatchString(hostAddress) {
 		return errors.New("smbhost: hostAddress must be a valid IP address or hostname")
@@ -259,6 +282,7 @@ func autoCreateWithRunner(ctx context.Context, req CreateRequest, run cmdRunner,
 	if err := validateCreateRequest(req); err != nil {
 		return CreateResult{}, redactError(err, req.Password)
 	}
+	req.LocalPath = filepath.Clean(req.LocalPath)
 
 	if err := os.MkdirAll(req.LocalPath, 0o755); err != nil {
 		return CreateResult{}, redactError(fmt.Errorf("smbhost: create share directory: %w", err), req.Password)
@@ -383,6 +407,7 @@ func createLinuxSambaWithRunner(ctx context.Context, req LinuxCreateRequest, run
 	if err := validateLinuxCreateRequest(req); err != nil {
 		return CreateResult{}, redactError(err, req.Password)
 	}
+	req.LocalPath = filepath.Clean(req.LocalPath)
 
 	// 1. Ensure the dedicated nologin local user exists.
 	if _, _, err := run(ctx, cmdRequest{Name: "id", Args: []string{"-u", req.Username}}); err != nil {

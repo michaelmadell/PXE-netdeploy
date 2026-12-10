@@ -563,8 +563,15 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 		BootManager:          api.AgentDeploymentPlanBootManager("windows-pca-2011"),
 	}
 	// ?name= tells the agent the file's name (DISM goes by .wim or .esd).
-	plan.Image.ContentUrl = agentFileURL(image.SHA256) + "?name=" + path.Base(image.Path)
-	plan.Image.Sha256, plan.Image.SizeBytes = image.SHA256, &size
+	plan.Image = &struct {
+		ContentUrl string `json:"contentUrl"`
+		Sha256     string `json:"sha256"`
+		SizeBytes  *int   `json:"sizeBytes,omitempty"`
+	}{
+		ContentUrl: agentFileURL(image.SHA256) + "?name=" + path.Base(image.Path),
+		Sha256:     image.SHA256,
+		SizeBytes:  &size,
+	}
 	if snap.BootOrderAfterDeploy != nil {
 		plan.BootOrderAfterDeploy = api.AgentDeploymentPlanBootOrderAfterDeploy(*snap.BootOrderAfterDeploy)
 	}

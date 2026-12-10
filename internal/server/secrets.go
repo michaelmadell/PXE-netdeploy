@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -240,6 +241,15 @@ func (s *Server) ReplaceSecretValue(ctx context.Context, req api.ReplaceSecretVa
 
 // DeleteSecret implements DELETE /secrets/{secretId}.
 func (s *Server) DeleteSecret(ctx context.Context, req api.DeleteSecretRequestObject) (api.DeleteSecretResponseObject, error) {
+	if targets, err := s.store.ListSmbTargets(ctx); err == nil {
+		for _, t := range targets {
+			if (t.CredentialSecretID != nil && *t.CredentialSecretID == req.SecretId) ||
+				(t.WriteCredentialSecretID != nil && *t.WriteCredentialSecretID == req.SecretId) {
+				return api.DeleteSecret409ApplicationProblemPlusJSONResponse(secretProblem(409, "secret_in_use",
+					fmt.Sprintf("The secret is in use: SMB target %q uses it.", t.Name))), nil
+			}
+		}
+	}
 	err := s.store.DeleteSecret(ctx, req.SecretId)
 	switch {
 	case errors.Is(err, store.ErrNotFound):

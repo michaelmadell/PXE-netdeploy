@@ -19,6 +19,8 @@ import (
 	"github.com/michaelmadell/pxe-netdeploy/internal/netsvc"
 	"github.com/michaelmadell/pxe-netdeploy/internal/secrets"
 	"github.com/michaelmadell/pxe-netdeploy/internal/settings"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbhost"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbtarget"
 	"github.com/michaelmadell/pxe-netdeploy/internal/store"
 	"github.com/michaelmadell/pxe-netdeploy/internal/uploads"
 )
@@ -49,9 +51,12 @@ type Server struct {
 	caps     capsCache
 	agent    agentState
 	auth     authState
-	dataDir  string
-	privs    func() hostcheck.Privileges
-	ipxe     *ipxe.Bundle
+	dataDir       string
+	privs         func() hostcheck.Privileges
+	ipxe          *ipxe.Bundle
+	smbSyncer     *smbtarget.Syncer
+	smbAutoCreate func(context.Context, smbhost.CreateRequest) (smbhost.CreateResult, error)
+	smbProbe      func(string) smbhost.Capabilities
 }
 
 // Deps are the Server's dependencies. Any may be nil in tests of operations
@@ -77,8 +82,10 @@ type Deps struct {
 	// DataDir is checked for permissions (Linux, ADR 0030); "" skips it.
 	DataDir string
 	// Privileges replaces the host probe in tests; nil probes once.
-	Privileges func() hostcheck.Privileges
-	Host       settings.HostLister // nil: settings.SystemHost
+	Privileges    func() hostcheck.Privileges
+	Host          settings.HostLister // nil: settings.SystemHost
+	SMBAutoCreate func(context.Context, smbhost.CreateRequest) (smbhost.CreateResult, error)
+	SMBProbe      func(string) smbhost.Capabilities
 }
 
 // New returns a Server.
@@ -86,9 +93,32 @@ func New(version string, d Deps) *Server {
 	if d.Host == nil {
 		d.Host = settings.SystemHost{}
 	}
+	if d.SMBAutoCreate == nil {
+		d.SMBAutoCreate = smbhost.AutoCreate
+	}
+	if d.SMBProbe == nil {
+		d.SMBProbe = smbhost.Probe
+	}
+	var smbSyncer *smbtarget.Syncer
+	if d.Store != nil {
+		var sr smbtarget.SecretReader
+		if d.Vault != nil {
+			sr = vaultShareCredentialReader{vault: d.Vault}
+		}
+		smbSyncer = smbtarget.NewSyncer(smbtarget.SyncerOptions{
+			Store:   d.Store,
+			Content: d.Content,
+			Secrets: sr,
+			Events:  d.Events,
+		})
+		if d.Jobs != nil && d.Content != nil {
+			d.Jobs.Register(smbSyncer.Kind())
+		}
+	}
 	return &Server{version: version, started: time.Now(), settings: d.Settings, network: d.Network,
 		store: d.Store, events: d.Events, content: d.Content, jobs: d.Jobs, uploads: d.Uploads, vault: d.Vault, backup: d.Backup, boot: d.Boot,
-		ca: d.CA, host: d.Host, auth: authState{dev: d.Dev, setup: d.Setup}, dataDir: d.DataDir, privs: d.Privileges, ipxe: d.IPXE}
+		ca: d.CA, host: d.Host, auth: authState{dev: d.Dev, setup: d.Setup}, dataDir: d.DataDir, privs: d.Privileges, ipxe: d.IPXE,
+		smbSyncer: smbSyncer, smbAutoCreate: d.SMBAutoCreate, smbProbe: d.SMBProbe}
 }
 
 // GetHealth reports per-service health from the running listeners, plus

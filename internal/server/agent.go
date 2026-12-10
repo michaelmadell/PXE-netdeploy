@@ -674,7 +674,7 @@ func (s *Server) deploymentSecretValues(ctx context.Context, id string) (map[str
 
 // AgentGetUnattend implements GET /agent/unattend: rendered on each
 // request, never stored (ADR 0026).
-func (s *Server) AgentGetUnattend(ctx context.Context, _ api.AgentGetUnattendRequestObject) (api.AgentGetUnattendResponseObject, error) {
+func (s *Server) AgentGetUnattend(ctx context.Context, req api.AgentGetUnattendRequestObject) (api.AgentGetUnattendResponseObject, error) {
 	t, ok, err := s.deploymentToken(ctx, false)
 	if err != nil {
 		return nil, err
@@ -702,8 +702,16 @@ func (s *Server) AgentGetUnattend(ctx context.Context, _ api.AgentGetUnattendReq
 	if err != nil {
 		return nil, err
 	}
-	in := unattend.Input{Arch: s.unattendArch(ctx, d), InstallMethod: snapshotInstallMethod(d.ProfileSnapshot), ComputerName: d.ComputerName,
-		Secrets: map[string][]byte{}, Client: clientData(c), ProfileID: d.ProfileID, DeploymentID: d.ID, Variables: d.Variables, Template: tpl}
+	var diskIndex int
+	if req.Params.Disk != nil && *req.Params.Disk >= 0 {
+		diskIndex = *req.Params.Disk
+	}
+	in := unattend.Input{
+		Arch: s.unattendArch(ctx, d), InstallMethod: snapshotInstallMethod(d.ProfileSnapshot),
+		DiskIndex: diskIndex, EditionIndex: snapshotEditionIndex(d.ProfileSnapshot),
+		ComputerName: d.ComputerName, Secrets: map[string][]byte{}, Client: clientData(c),
+		ProfileID: d.ProfileID, DeploymentID: d.ID, Variables: d.Variables, Template: tpl,
+	}
 	for id, v := range values {
 		in.Secrets[id] = v.value
 		if v.kind == "odj-blob" {

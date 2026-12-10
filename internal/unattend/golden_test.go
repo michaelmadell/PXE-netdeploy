@@ -1,9 +1,11 @@
 package unattend
 
 import (
+	"encoding/xml"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -58,6 +60,80 @@ func TestBuiltinGolden(t *testing.T) {
 		want, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("%s: output differs from %s\n--- got\n%s", c.name, path, got)
+		}
+	}
+}
+
+func TestBuiltinSMBRendersWindowsPEPass(t *testing.T) {
+	amp := "A&B-01"
+	cases := []goldenCase{
+		{
+			name:    "smb-none",
+			profile: `{"identity":{"mode":"none"}}`,
+			in:      Input{InstallMethod: "smb", DiskIndex: 1, EditionIndex: 6},
+		},
+		{
+			name:    "smb-local",
+			profile: `{"identity":{"mode":"local","accounts":[{"name":"admin","displayName":"Lab <Admin>","group":"Administrators","passwordSecretId":"s1"},{"name":"user","group":"Users","passwordSecretId":"s2"}],"autoLogon":{"account":"admin","count":3}},"osSettings":{"productKeySecretId":"k1"}}`,
+			in: Input{
+				InstallMethod: "smb",
+				DiskIndex:     1,
+				EditionIndex:  6,
+				ComputerName:  &amp,
+				Secrets:       map[string][]byte{"s1": []byte("p<&>w"), "s2": []byte("ü"), "k1": []byte("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE\n")},
+			},
+		},
+	}
+	for _, c := range cases {
+		p, err := Parse([]byte(c.profile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Render(p, c.in)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		// Must be valid XML.
+		var doc any
+		if err := xml.Unmarshal(got, &doc); err != nil {
+			t.Fatalf("%s: invalid XML: %v\n%s", c.name, err, got)
+		}
+		// Must check clean with Check.
+		d, err := Prepare(p, c.in)
+		if err != nil {
+			t.Fatalf("%s: Prepare: %v", c.name, err)
+		}
+		if fs := Check(got, d); len(fs) != 0 {
+			t.Errorf("%s: Check findings: %+v", c.name, fs)
+		}
+		s := string(got)
+		for _, wantSub := range []string{
+			`<settings pass="windowsPE">`,
+			`<DiskID>1</DiskID>`,
+			`<PartitionID>4</PartitionID>`,
+			`<Extend>true</Extend>`,
+			`<Key>/IMAGE/INDEX</Key>`,
+			`<Value>6</Value>`,
+			`<TypeID>de94bba4-06d1-4d40-a16a-bfd50179d6ac</TypeID>`,
+		} {
+			if !strings.Contains(s, wantSub) {
+				t.Errorf("%s: missing %q in output:\n%s", c.name, wantSub, s)
+			}
+		}
+		path := filepath.Join("testdata", "builtin", c.name+".xml")
+		if *update {
+			os.MkdirAll(filepath.Dir(path), 0o755)
+			if err := os.WriteFile(path, got, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: read golden: %v", c.name, err)
 		}
 		if string(got) != string(want) {
 			t.Errorf("%s: output differs from %s\n--- got\n%s", c.name, path, got)

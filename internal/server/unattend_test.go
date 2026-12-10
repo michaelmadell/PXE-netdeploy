@@ -138,6 +138,66 @@ func TestUnattendTemplates(t *testing.T) {
 	}
 }
 
+func TestUnattendSMBPreviewAndAgentDiskParam(t *testing.T) {
+	f := newAgentFixture(t)
+	builtin := unattend.Builtin().Content
+
+	// Built-in preview: default (agent) strips windowsPE; smb renders windowsPE.
+	resAgent := decode[api.UnattendRenderResult](t, f.call("POST", "/unattend-templates/builtin/render", "", `{"identityMode":"none"}`))
+	if !resAgent.Ok || strings.Contains(resAgent.Content, "windowsPE") {
+		t.Errorf("agent preview: %+v", resAgent)
+	}
+	resSMB := decode[api.UnattendRenderResult](t, f.call("POST", "/unattend-templates/builtin/render", "", `{"identityMode":"none","installMethod":"smb"}`))
+	if !resSMB.Ok || !strings.Contains(resSMB.Content, `pass="windowsPE"`) || !strings.Contains(resSMB.Content, "<DiskID>0</DiskID>") || !strings.Contains(resSMB.Content, "<Value>1</Value>") {
+		t.Errorf("smb preview: %+v", resSMB)
+	}
+
+	// Draft preview honors installMethod: smb.
+	draft, _ := json.Marshal(map[string]any{
+		"identityMode":  "none",
+		"installMethod": "smb",
+		"template":      map[string]any{"name": "d", "content": builtin, "identityModes": []string{"none"}},
+	})
+	resDraft := decode[api.UnattendRenderResult](t, f.call("POST", "/unattend-templates/render", "", string(draft)))
+	if !resDraft.Ok || !strings.Contains(resDraft.Content, `pass="windowsPE"`) {
+		t.Errorf("smb draft preview: %+v", resDraft)
+	}
+
+	// GET /agent/unattend?disk=2 injects DiskIndex=2 and EditionIndex from the profile snapshot.
+	tplBody := templateBody(t, "DiskEcho", strings.Replace(builtin,
+		"  <settings pass=\"specialize\">",
+		"  <!-- disk={{.DiskIndex}} edition={{.EditionIndex}} -->\n  <settings pass=\"specialize\">", 1),
+		[]string{"none", "local"})
+	w := f.call("POST", "/unattend-templates", "", tplBody)
+	if w.Code != 201 {
+		t.Fatalf("create template: %d %s", w.Code, w.Body)
+	}
+	tp := decode[api.UnattendTemplate](t, w)
+
+	p, err := f.st.Profile(f.ctx, f.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := p.ProfileInput
+	pin.UnattendTemplateID = tp.Id
+	pin.EditionIndex = 6
+	if _, err := f.st.ReplaceProfile(f.ctx, p.ID, pin, p.Version); err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.st.CreateClient(f.ctx, store.ClientInput{MAC: "00:15:5d:00:85:09", ProfileID: &f.profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.call("POST", "/deployments", "", `{"clientId":"`+c.ID+`","profileId":"`+f.profile+`"}`); w.Code != 201 {
+		t.Fatalf("arm: %d %s", w.Code, w.Body)
+	}
+	ci := decode[api.AgentCheckInResult](t, f.call("POST", "/agent/check-in", "", identity))
+	w = f.call("GET", "/agent/unattend?disk=2", ci.Armed.Token, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "disk=2 edition=6") {
+		t.Errorf("agent unattend with disk=2: %d\n%s", w.Code, w.Body.String())
+	}
+}
+
 func hasFinding(fs []api.ValidationFinding, code string) bool {
 	for _, f := range fs {
 		if f.Code == code {

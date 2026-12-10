@@ -15,7 +15,9 @@ const Mask = "********"
 // contract: renaming one breaks stored templates.
 type Data struct {
 	Arch          string // amd64 or arm64
-	InstallMethod string // agent (smb later)
+	InstallMethod string // agent or smb
+	DiskIndex     int    // target disk index (smb windowsPE pass; 0 in previews)
+	EditionIndex  int    // WIM edition index (1-based)
 	ComputerName  string // empty: Windows picks it, or the ODJ blob names it
 	OS            OSData
 	Identity      IdentityData
@@ -86,6 +88,10 @@ type Input struct {
 	Arch string
 	// InstallMethod is agent (default) or smb.
 	InstallMethod string
+	// DiskIndex is the selected target disk index for smb windowsPE pass (default 0).
+	DiskIndex int
+	// EditionIndex is the WIM edition index (1-based; default 1 if <= 0).
+	EditionIndex int
 	// ComputerName is the rendered name; nil lets Windows choose.
 	ComputerName *string
 	// Secrets are the decrypted values by secret id.
@@ -155,6 +161,7 @@ func Prepare(p Profile, in Input) (Data, error) {
 	}
 	d := Data{
 		Arch: in.Arch, InstallMethod: in.InstallMethod,
+		DiskIndex: in.DiskIndex, EditionIndex: in.EditionIndex,
 		OS: OSData{UILanguage: p.OS.UILanguage, SystemLocale: p.OS.SystemLocale, UserLocale: p.OS.UserLocale,
 			InputLocale: p.OS.InputLocale, TimeZone: p.OS.TimeZone},
 		Identity:   IdentityData{Mode: p.Identity.Mode, HideEULA: true},
@@ -168,6 +175,9 @@ func Prepare(p Profile, in Input) (Data, error) {
 	}
 	if d.InstallMethod == "" {
 		d.InstallMethod = "agent"
+	}
+	if d.EditionIndex <= 0 {
+		d.EditionIndex = 1
 	}
 	if d.Variables == nil {
 		d.Variables = map[string]string{}

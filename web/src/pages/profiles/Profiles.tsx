@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListChecks, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import { ListChecks, Pencil, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router";
 import { api, type Schemas } from "@/api/client";
@@ -10,6 +10,7 @@ import { ApiError, errorMessage, unwrap } from "@/lib/problem";
 import { linuxImages, useBootImages, useDriverGroups, useSettings, windowsImages } from "@/pages/boot/data";
 import { useImages } from "@/pages/images/data";
 import { Findings, useValidation } from "@/pages/deployments/parts";
+import { useSmbTargets } from "@/pages/settings/SmbTargets";
 import { BUILTIN, modeText, profileTemplateId, useTemplates } from "@/pages/templates/data";
 import { LinuxInstallFields, linuxDraft, linuxInput, linuxProblems, type LinuxDraft } from "./LinuxInstallFields";
 import { IdentityFields, OsFields, VariablesField, identityProblems, osToInput, parseVariables, type Identity, type OsDraft } from "./IdentityFields";
@@ -41,6 +42,9 @@ const codes: Record<string, string> = {
   profile_in_use: "This profile is the default, or a client is assigned to it. Change those first.",
   unknown_unattend_template: "That unattend template no longer exists.",
   template_identity_mismatch: "The unattend template doesn’t handle these accounts. Choose another template, or change what it handles.",
+  unknown_smb_target: "That SMB target no longer exists.",
+  smb_target_required: "Choose an SMB target for SMB installs.",
+  smb_setup_missing: "That Windows image has no setup.exe, so it can’t be installed over SMB.",
 };
 const message = (e: unknown) => (e instanceof ApiError && codes[e.code]) || errorMessage(e);
 
@@ -205,6 +209,7 @@ export function ProfilesPage() {
                   <tr key={p.id} className="border-b last:border-0">
                     <td className={td}>
                       <span className="font-medium">{p.name}</span>{" "}
+                      {p.installMethod === "smb" && <Badge>SMB</Badge>}{" "}
                       {p.id === defaultId && <Badge tone="success">Default</Badge>}
                       {p.description && <div className="text-xs text-muted-foreground">{p.description}</div>}
                     </td>
@@ -308,13 +313,16 @@ function ProfileForm({
   onDone: () => void;
   onCancel: () => void;
 }) {
+  const qc = useQueryClient();
   const bootImages = useBootImages();
   const images = useImages();
   const templates = useTemplates();
   const driverGroups = useDriverGroups();
+  const smbTargets = useSmbTargets();
   const sources = windowsImages(images.data?.items);
   const linuxSources = linuxImages(images.data?.items);
   const boots = bootImages.data?.items ?? [];
+  const smbTargetItems = smbTargets.data?.items ?? [];
 
   const [kind, setKind] = useState<Schemas["ProfileKind"]>(profile?.kind ?? "windows");
   const [linuxImageId, setLinuxImageId] = useState(
@@ -325,6 +333,8 @@ function ProfileForm({
   const linuxIssues = linuxProblems(linux);
 
   const [name, setName] = useState(profile?.name ?? "");
+  const [installMethod, setInstallMethod] = useState<Schemas["InstallMethod"]>(profile?.installMethod ?? "agent");
+  const [smbTargetId, setSmbTargetId] = useState(profile?.smbTargetId ?? "");
   const [bootImageId, setBootImageId] = useState(profile?.bootImageId ?? (boots.length === 1 ? boots[0]!.id : ""));
   const [installImageId, setInstallImageId] = useState(
     profile?.kind === "windows" ? profile.installImageId : sources.length === 1 ? sources[0]!.image.id : "",
@@ -353,11 +363,28 @@ function ProfileForm({
   const linuxSource = linuxSources.find((l) => l.image.id === linuxImageId);
   const kernelArgsBad = kernelArgs.length > 1024 || /["\r\n]/.test(kernelArgs);
   const linuxValid = !!name.trim() && !!linuxSource?.linux.deployable && !kernelArgsBad && linuxIssues.length === 0;
+  const selectedTarget = smbTargetItems.find((t) => t.id === smbTargetId);
+  const syncedImage = selectedTarget && installImageId ? selectedTarget.syncedImages.find((im) => im.imageId === installImageId) : undefined;
+  const syncImage = useMutation({
+    mutationFn: async () =>
+      unwrap(
+        await api.POST("/smb-targets/{smbTargetId}/sync", {
+          params: { path: { smbTargetId } },
+          body: { imageId: installImageId },
+        }),
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["smb-targets"] });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+    },
+  });
+
   const windowsValid =
     !!name.trim() &&
     !!bootImageId &&
     !!installImageId &&
     editionIndex !== null &&
+    (installMethod !== "smb" || !!smbTargetId) &&
     !mismatch &&
     !templateMismatch &&
     problems.length === 0 &&
@@ -381,8 +408,9 @@ function ProfileForm({
             }
           : {
         kind: "windows",
-        installMethod: "agent",
         ...kept,
+        installMethod,
+        smbTargetId: installMethod === "smb" ? smbTargetId : null,
         name: name.trim(),
         bootImageId,
         installImageId,
@@ -501,6 +529,100 @@ function ProfileForm({
           <Alert tone="error">
             The boot image is {boot.architecture} and the Windows image is {source.win.architecture}. Choose a matching pair.
           </Alert>
+        )}
+
+        <RadioCards
+          legend="Install method"
+          value={installMethod}
+          onChange={setInstallMethod}
+          options={[
+            {
+              value: "agent",
+              label: "Agent (DISM over HTTP)",
+              description: "The WinPE agent partitions the disk and applies the Windows image over HTTP.",
+            },
+            {
+              value: "smb",
+              label: "SMB (setup.exe)",
+              description: "WinPE mounts an SMB share and runs Windows Setup (setup.exe) with the full unattend file.",
+            },
+          ]}
+        />
+
+        {installMethod === "smb" && (
+          <div className="space-y-3 rounded-md border bg-muted/30 p-4">
+            <Field
+              label="SMB target"
+              path="smbTargetId"
+              hint={
+                smbTargetItems.length === 0 ? (
+                  <>
+                    No SMB targets configured yet.{" "}
+                    <Link to="/settings?tab=smb" className="text-primary underline-offset-4 hover:underline">
+                      Add one in Settings → SMB targets
+                    </Link>
+                    .
+                  </>
+                ) : (
+                  <>
+                    Share where the Windows image is staged for <code className="font-mono">setup.exe</code>.{" "}
+                    <Link to="/settings?tab=smb" className="text-primary underline-offset-4 hover:underline">
+                      Manage SMB targets
+                    </Link>
+                  </>
+                )
+              }
+            >
+              {(p) => (
+                <Select {...p} value={smbTargetId} onChange={(e) => setSmbTargetId(e.target.value)}>
+                  <option value="" disabled>
+                    Choose an SMB target…
+                  </option>
+                  {smbTargetItems.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} · {t.uncPath}
+                    </option>
+                  ))}
+                  {smbTargetId && !smbTargetItems.some((t) => t.id === smbTargetId) && (
+                    <option value={smbTargetId}>{smbTargetId}</option>
+                  )}
+                </Select>
+              )}
+            </Field>
+
+            {selectedTarget && installImageId && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-muted-foreground">Image status on target:</span>
+                  {syncedImage?.status === "ready" ? (
+                    <Badge tone="success">Ready</Badge>
+                  ) : syncedImage?.status === "syncing" ? (
+                    <Badge tone="warning">Syncing…</Badge>
+                  ) : syncedImage?.status === "pending" ? (
+                    <Badge tone="neutral">Pending</Badge>
+                  ) : syncedImage?.status === "failed" ? (
+                    <Badge tone="error">Failed</Badge>
+                  ) : (
+                    <Badge tone="neutral">Not synced</Badge>
+                  )}
+                  {syncedImage?.status === "failed" && syncedImage.error && (
+                    <span className="text-xs text-destructive">{syncedImage.error}</span>
+                  )}
+                </div>
+                {syncedImage?.status !== "ready" && syncedImage?.status !== "syncing" && (
+                  <Button size="sm" variant="secondary" disabled={syncImage.isPending} onClick={() => syncImage.mutate()}>
+                    <RefreshCw aria-hidden /> {syncImage.isPending ? "Queuing…" : "Sync image now"}
+                  </Button>
+                )}
+              </div>
+            )}
+            {syncImage.isError && <Alert tone="error">{errorMessage(syncImage.error)}</Alert>}
+            {selectedTarget && installImageId && syncedImage?.status !== "ready" && (
+              <p className="text-xs text-muted-foreground">
+                Saving an SMB profile also queues an image sync automatically if the image is not yet ready on the target.
+              </p>
+            )}
+          </div>
         )}
 
         <RadioCards

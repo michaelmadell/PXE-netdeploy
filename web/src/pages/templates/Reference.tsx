@@ -34,7 +34,29 @@ export function Reference() {
             {row(".Client.Serial, .Client.MAC, .Client.SMBIOSUUID, .Client.Hostname, .Client.ID", "The machine.")}
             {row(".Profile.Name, .Profile.ID, .Deployment.ID", <>The deployment’s id is <code className="font-mono">preview</code> in previews.</>)}
             {row(".Variables.name", "Template defaults, then the profile’s, then the client’s.")}
-            {row(".InstallMethod", "agent. The windowsPE pass is left out of what the agent gets.")}
+            {row(
+              ".InstallMethod",
+              <>
+                <code className="font-mono">agent</code> or <code className="font-mono">smb</code>. In <code className="font-mono">agent</code> mode the{" "}
+                <code className="font-mono">windowsPE</code> pass is stripped after rendering; in <code className="font-mono">smb</code> mode it is
+                kept and passed to <code className="font-mono">setup.exe</code>.
+              </>,
+            )}
+            {row(
+              ".DiskIndex",
+              <>
+                Target disk number (<code className="font-mono">0</code> in previews; set to the selected disk when the WinPE agent fetches the
+                answer file in <code className="font-mono">smb</code> mode).
+              </>,
+            )}
+            {row(
+              ".EditionIndex",
+              <>
+                Windows image edition index from the profile (<code className="font-mono">1</code> in previews), used by{" "}
+                <code className="font-mono">windowsPE</code> <code className="font-mono">ImageInstall</code> metadata in{" "}
+                <code className="font-mono">smb</code> mode.
+              </>,
+            )}
           </tbody>
         </table>
         <table className="w-full">

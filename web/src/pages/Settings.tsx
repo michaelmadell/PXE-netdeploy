@@ -11,6 +11,7 @@ import { ApiError, errorMessage, unwrap, type FieldError } from "@/lib/problem";
 import { AdminCertificate } from "./settings/AdminCertificate";
 import { ContentHttps } from "./settings/ContentHttps";
 import { BackupSettingsSection, BackupStatusSection } from "./settings/Backups";
+import { SmbTargetsSection } from "./settings/SmbTargets";
 
 type Settings = Schemas["Settings"];
 type Iface = Schemas["InterfaceSettings"];
@@ -37,6 +38,7 @@ const tabs = [
   { id: "network", label: "Network" },
   { id: "deployments", label: "Deployments" },
   { id: "storage", label: "Storage & backups" },
+  { id: "smb", label: "SMB targets" },
   { id: "admin", label: "Admin" },
 ] as const;
 type Tab = (typeof tabs)[number]["id"];
@@ -246,14 +248,7 @@ export function SettingsPage() {
 
   return (
     <FieldErrors value={fieldErrors}>
-      <form
-        className="max-w-4xl pb-24"
-        noValidate
-        onSubmit={(e) => {
-          e.preventDefault();
-          save.mutate(draft);
-        }}
-      >
+      <div className="max-w-4xl pb-24">
         <PageHeader
           title="Settings"
           description="Changes apply together when you save. If a listener can’t start, nothing changes and the running configuration is kept."
@@ -270,6 +265,18 @@ export function SettingsPage() {
             return { ...t, badge: n > 0 ? <Badge tone="error">{n}</Badge> : undefined };
           })}
         />
+        {tab === "smb" ? (
+          <div {...tabPanelProps("settings", "smb")}>
+            <SmbTargetsSection />
+          </div>
+        ) : (
+        <form
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate(draft);
+          }}
+        >
         {tab === "network" && (
           <div {...tabPanelProps("settings", "network")}>
             <div className="space-y-6">
@@ -658,7 +665,9 @@ export function SettingsPage() {
             )}
           </div>
         </div>
-      </form>
+        </form>
+        )}
+      </div>
     </FieldErrors>
   );
 }

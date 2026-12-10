@@ -475,6 +475,14 @@ func TestAgentPlanForSMBDeployment(t *testing.T) {
 	if plan.Smb.Password == nil || *plan.Smb.Password != "s3cr3t-share-pw" {
 		t.Errorf("smb.password: %v", plan.Smb.Password)
 	}
+	// Plaintext SMB password must never be persisted in SQLite deployments.plan.
+	rawPlan, err := st.DeploymentPlan(ctx, ci.Armed.DeploymentId)
+	if err != nil {
+		t.Fatalf("DeploymentPlan: %v", err)
+	}
+	if strings.Contains(string(rawPlan), "s3cr3t-share-pw") {
+		t.Errorf("stored deployments.plan must not contain plaintext SMB password: %s", string(rawPlan))
+	}
 	if plan.Smb.SetupPath == nil || *plan.Smb.SetupPath != wantSetup {
 		t.Errorf("smb.setupPath: got %v, want %q", plan.Smb.SetupPath, wantSetup)
 	}

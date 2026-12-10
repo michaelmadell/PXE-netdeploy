@@ -601,17 +601,11 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q does not contain setup.exe or sources/setup.exe", im.Name)
 		}
 		setupPath := path.Join("images", im.ID, relSetup)
-		var username, password *string
-		if target.CredentialSecretID != nil && *target.CredentialSecretID != "" {
-			if s.vault == nil {
-				return api.AgentDeploymentPlan{}, nil, errors.New("secrets vault is unavailable")
-			}
-			c, err := s.vault.Credential(ctx, *target.CredentialSecretID, string(api.SecretKindShareCredential))
-			if err != nil {
-				return api.AgentDeploymentPlan{}, nil, fmt.Errorf("smb target %q credential: %w", target.Name, err)
-			}
-			u, pw := c.Username, c.Password
-			username, password = &u, &pw
+		// Validate/decrypt share credentials now so broken secrets fail fast,
+		// but never persist plaintext credentials in deployments.plan; they
+		// are injected on demand in AgentGetDeployment.
+		if _, _, err := s.smbTargetReadCredential(ctx, target); err != nil {
+			return api.AgentDeploymentPlan{}, nil, err
 		}
 		unc := target.UNCPath
 		plan.Smb = &struct {
@@ -621,8 +615,6 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 			Username  *string `json:"username"`
 		}{
 			UncPath:   &unc,
-			Username:  username,
-			Password:  password,
 			SetupPath: &setupPath,
 		}
 		dest = api.AgentDeploymentPlanUnattendDestinationSetupArgument
@@ -842,6 +834,23 @@ func (s *Server) deploymentToken(ctx context.Context, allowCancelled bool) (stor
 	return t, err == nil, err
 }
 
+// smbTargetReadCredential decrypts an SMB target's client read credential
+// (share-credential secret) on demand without persisting or logging plaintext.
+func (s *Server) smbTargetReadCredential(ctx context.Context, target store.SmbTarget) (username, password *string, err error) {
+	if target.CredentialSecretID == nil || *target.CredentialSecretID == "" {
+		return nil, nil, nil
+	}
+	if s.vault == nil {
+		return nil, nil, errors.New("secrets vault is unavailable")
+	}
+	c, err := s.vault.Credential(ctx, *target.CredentialSecretID, string(api.SecretKindShareCredential))
+	if err != nil {
+		return nil, nil, fmt.Errorf("smb target %q credential: %w", target.Name, err)
+	}
+	u, pw := c.Username, c.Password
+	return &u, &pw, nil
+}
+
 // AgentGetDeployment implements GET /agent/deployment.
 func (s *Server) AgentGetDeployment(ctx context.Context, _ api.AgentGetDeploymentRequestObject) (api.AgentGetDeploymentResponseObject, error) {
 	t, ok, err := s.deploymentToken(ctx, false)
@@ -858,6 +867,29 @@ func (s *Server) AgentGetDeployment(ctx context.Context, _ api.AgentGetDeploymen
 	var plan api.AgentDeploymentPlan
 	if err := json.Unmarshal(raw, &plan); err != nil {
 		return nil, err
+	}
+	if plan.InstallMethod == api.InstallMethodSmb && plan.Smb != nil {
+		d, err := s.store.Deployment(ctx, *t.DeploymentID)
+		if err != nil {
+			return nil, err
+		}
+		var snap struct {
+			SmbTargetID *string `json:"smbTargetId"`
+		}
+		if err := json.Unmarshal(d.ProfileSnapshot, &snap); err != nil {
+			return nil, fmt.Errorf("profile snapshot: %w", err)
+		}
+		if snap.SmbTargetID != nil && strings.TrimSpace(*snap.SmbTargetID) != "" {
+			target, err := s.store.SmbTarget(ctx, *snap.SmbTargetID)
+			if err != nil {
+				return nil, fmt.Errorf("smb target %s: %w", *snap.SmbTargetID, err)
+			}
+			username, password, err := s.smbTargetReadCredential(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			plan.Smb.Username, plan.Smb.Password = username, password
+		}
 	}
 	return api.AgentGetDeployment200JSONResponse(plan), nil
 }

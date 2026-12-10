@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/michaelmadell/pxe-netdeploy/internal/api"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbtarget"
 	"github.com/michaelmadell/pxe-netdeploy/internal/store"
 	"github.com/michaelmadell/pxe-netdeploy/internal/unattend"
 )
@@ -47,6 +48,56 @@ func (s *Server) validateProfile(ctx context.Context, p store.Profile) ([]findin
 	}
 	if p.Kind == store.ProfileLinux {
 		return s.validateLinuxProfile(ctx, p, fs)
+	}
+
+	// SMB install method: verify ISO tree contains setup.exe and image is synced
+	// (ready) on the configured SMB target.
+	if p.InstallMethod == string(api.InstallMethodSmb) {
+		var imgName, imgTreeID string
+		if im, err := s.store.Image(ctx, p.InstallImageID); err == nil {
+			imgName = im.Name
+			if im.Status == store.ImageReady && im.TreeID != nil && *im.TreeID != "" {
+				imgTreeID = *im.TreeID
+				entries, err := s.store.TreeEntries(ctx, imgTreeID)
+				if err != nil {
+					return nil, err
+				}
+				if _, ok := smbtarget.FindSetupPath(entries); !ok {
+					add("error", "missing_setup_exe", "Image %q does not contain setup.exe or sources/setup.exe.", im.Name)
+				}
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if imgName == "" {
+			imgName = p.InstallImageID
+		}
+		if p.SMBTargetID != nil && strings.TrimSpace(*p.SMBTargetID) != "" {
+			target, err := s.store.SmbTarget(ctx, *p.SMBTargetID)
+			if err == nil {
+				row, rerr := s.store.SmbTargetImage(ctx, target.ID, p.InstallImageID)
+				switch {
+				case errors.Is(rerr, store.ErrNotFound):
+					add("error", "smb_image_not_synced", "Image %q has not been synced to SMB target %q.", imgName, target.Name)
+				case rerr != nil:
+					return nil, rerr
+				case row.Status == "ready":
+					if imgTreeID != "" && row.TreeID != "" && row.TreeID != imgTreeID {
+						add("error", "smb_image_not_synced", "Image %q on SMB target %q is out of date; sync it again.", imgName, target.Name)
+					}
+				case row.Status == "pending" || row.Status == "syncing":
+					add("error", "smb_image_syncing", "Image %q is currently syncing to SMB target %q.", imgName, target.Name)
+				default:
+					if row.Error != nil && *row.Error != "" {
+						add("error", "smb_image_not_synced", "Image %q failed to sync to SMB target %q: %s", imgName, target.Name, *row.Error)
+					} else {
+						add("error", "smb_image_not_synced", "Image %q has not been synced to SMB target %q.", imgName, target.Name)
+					}
+				}
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+		}
 	}
 
 	// Boot image.
@@ -263,7 +314,7 @@ func (s *Server) checkUnattend(ctx context.Context, spec unattend.TemplateSpec, 
 			vars[k] = "sample-" + k
 		}
 	}
-	in := unattend.Input{Arch: s.imageArch(ctx, p.InstallImageID), InstallMethod: p.InstallMethod, Masked: true, Client: client,
+	in := unattend.Input{Arch: s.imageArch(ctx, p.InstallImageID), InstallMethod: p.InstallMethod, EditionIndex: p.EditionIndex, Masked: true, Client: client,
 		ProfileID: p.ID, DeploymentID: "preview", Variables: vars, Template: tpl}
 	if pat := up.OS.ComputerNamePattern; pat != nil && *pat != "" {
 		nd := unattend.NameData{Client: unattend.NameClient{Serial: client.Serial, MAC: client.MAC, SMBIOSUUID: client.SMBIOSUUID,

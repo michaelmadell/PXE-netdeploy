@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/michaelmadell/pxe-netdeploy/internal/api"
 	"github.com/michaelmadell/pxe-netdeploy/internal/autoinstall"
 	"github.com/michaelmadell/pxe-netdeploy/internal/events"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbtarget"
 	"github.com/michaelmadell/pxe-netdeploy/internal/store"
 	"github.com/michaelmadell/pxe-netdeploy/internal/unattend"
 )
@@ -22,7 +24,7 @@ import (
 // the profile's kind allows (ADR 0034). A problem means the input is invalid.
 func profileInput(b *api.ProfileInput) (store.ProfileInput, *api.Problem, error) {
 	in := store.ProfileInput{
-		Name: b.Name, Kind: store.ProfileWindows, InstallImageID: b.InstallImageId, SMBTargetID: b.SmbTargetId,
+		Name: b.Name, Kind: store.ProfileWindows, InstallImageID: b.InstallImageId, SMBTargetID: trimOptString(b.SmbTargetId),
 		UnattendTemplateID: b.UnattendTemplateId, OSDriverGroupIDs: []string{}, Variables: map[string]string{},
 		BootOrderAfterDeploy: "disk-first",
 	}
@@ -177,8 +179,17 @@ func (s *Server) checkProfile(ctx context.Context, in store.ProfileInput) (*api.
 		}
 		return nil, nil
 	}
-	if in.InstallMethod == "smb" {
-		return profileProblem(http.StatusUnprocessableEntity, "not_implemented", "Not implemented", "installMethod smb arrives with the agent's SMB install (Phase 4 decision 4)."), nil
+	if in.InstallMethod == string(api.InstallMethodSmb) {
+		if in.SMBTargetID == nil || strings.TrimSpace(*in.SMBTargetID) == "" {
+			return profileProblem(http.StatusUnprocessableEntity, "missing_smb_target", "SMB target required",
+				"An SMB profile requires smbTargetId."), nil
+		}
+		if _, err := s.store.SmbTarget(ctx, *in.SMBTargetID); errors.Is(err, store.ErrNotFound) {
+			return profileProblem(http.StatusUnprocessableEntity, "unknown_smb_target", "Unknown SMB target",
+				"No SMB target "+*in.SMBTargetID+"."), nil
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	var mode struct {
 		Mode string `json:"mode"`
@@ -287,6 +298,7 @@ func (s *Server) CreateProfile(ctx context.Context, req api.CreateProfileRequest
 		var pr store.Profile
 		if pr, err = s.store.CreateProfile(ctx, in); err == nil {
 			s.events.Publish(events.Event{Type: events.ProfileUpdated, ResourceID: pr.ID})
+			s.maybeAutoSyncSmbProfile(ctx, pr)
 			out, err := profileToAPI(pr)
 			if err != nil {
 				return nil, err
@@ -367,6 +379,7 @@ func (s *Server) ReplaceProfile(ctx context.Context, req api.ReplaceProfileReque
 		switch {
 		case err == nil:
 			s.events.Publish(events.Event{Type: events.ProfileUpdated, ResourceID: pr.ID})
+			s.maybeAutoSyncSmbProfile(ctx, pr)
 			out, err := profileToAPI(pr)
 			if err != nil {
 				return nil, err
@@ -408,6 +421,38 @@ func (s *Server) DeleteProfile(ctx context.Context, req api.DeleteProfileRequest
 
 func profileNotFound(id string) api.Problem {
 	return newProblem(http.StatusNotFound, "not_found", "Not found", "No profile "+id+".", nil)
+}
+
+// maybeAutoSyncSmbProfile queues an smb.sync job when a saved SMB profile's
+// install image is not yet ready on its SMB target. Best-effort: failures are
+// logged and never fail the profile save.
+func (s *Server) maybeAutoSyncSmbProfile(ctx context.Context, pr store.Profile) {
+	if pr.Kind != store.ProfileWindows || pr.InstallMethod != string(api.InstallMethodSmb) || pr.SMBTargetID == nil || *pr.SMBTargetID == "" || pr.InstallImageID == "" {
+		return
+	}
+	im, err := s.store.Image(ctx, pr.InstallImageID)
+	if err != nil || im.Status != store.ImageReady || im.TreeID == nil || *im.TreeID == "" {
+		return
+	}
+	entries, err := s.store.TreeEntries(ctx, *im.TreeID)
+	if err != nil {
+		return
+	}
+	if _, ok := smbtarget.FindSetupPath(entries); !ok {
+		return
+	}
+	if row, err := s.store.SmbTargetImage(ctx, *pr.SMBTargetID, pr.InstallImageID); err == nil &&
+		row.Status == "ready" && (row.TreeID == "" || row.TreeID == *im.TreeID) {
+		return
+	}
+	jobID, err := s.enqueueSmbSync(ctx, *pr.SMBTargetID, pr.InstallImageID)
+	if err != nil {
+		slog.Warn("auto-queue smb sync for profile", "profile_id", pr.ID, "target_id", *pr.SMBTargetID, "image_id", pr.InstallImageID, "err", err)
+		return
+	}
+	if jobID != "" && s.jobs != nil {
+		s.jobs.Wake()
+	}
 }
 
 // profileToAPI builds the API object through JSON: the stored identity and

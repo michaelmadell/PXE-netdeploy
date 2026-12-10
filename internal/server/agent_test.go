@@ -17,6 +17,7 @@ import (
 	"github.com/michaelmadell/pxe-netdeploy/internal/api"
 	"github.com/michaelmadell/pxe-netdeploy/internal/cas"
 	"github.com/michaelmadell/pxe-netdeploy/internal/events"
+	"github.com/michaelmadell/pxe-netdeploy/internal/secrets"
 	"github.com/michaelmadell/pxe-netdeploy/internal/settings"
 	"github.com/michaelmadell/pxe-netdeploy/internal/store"
 )
@@ -308,5 +309,192 @@ func TestAgentArmedCheckIn(t *testing.T) {
 	}
 	if d, _ := f.st.Deployment(f.ctx, d.ID); d.Status != "running" {
 		t.Errorf("not consumed: %s", d.Status)
+	}
+}
+
+func TestAgentPlanForSMBDeployment(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	content, err := cas.Open(ctx, cas.Options{Root: filepath.Join(dir, "content"), Store: st, Reserve: func() int64 { return 0 }, Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := secrets.NewVault(st, secrets.NewKeys(dir))
+
+	upload := func(sha string) string {
+		name := "x"
+		u, _ := st.CreateUpload(ctx, store.NewUpload{Length: 10, Filename: &name, HashState: []byte("h"), ExpiresAt: time.Now().Add(time.Hour)})
+		st.CheckpointUpload(ctx, u.ID, store.UploadCheckpoint{Offset: 10, HashState: []byte("h"), SHA256: &sha, ExpiresAt: time.Now().Add(time.Hour)})
+		return u.ID
+	}
+
+	// Windows image with setup.exe + sources/install.wim.
+	im, _, _ := st.CreateImageImport(ctx, store.NewImageImport{Name: "Win11", UploadID: upload(strings.Repeat("a", 64))}, "image.import")
+	stg, _ := content.NewStaging("img")
+	if _, _, err := stg.Add("setup.exe", strings.NewReader("MZ-SETUP")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stg.Add("sources/install.wim", strings.NewReader("WIM DATA 0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	var imgTreeID string
+	if _, err := stg.Commit(ctx, store.TreeImage, func(ctx context.Context, tree string) error {
+		imgTreeID = tree
+		return st.CompleteImageImport(ctx, im.ID, store.ImportResult{Kind: "windows", TreeID: tree,
+			Details: json.RawMessage(`{"kind":"windows","architecture":"x64","editions":[{"index":6,"name":"Pro"}]}`)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ready boot image with 2023 CA boot manager and OS driver capability.
+	canAdd := true
+	bi, _ := st.CreateBootImage(ctx, store.BootImageInput{Name: "pe", SourceImageID: im.ID, SourceIndex: 2, Architecture: "x64",
+		ServerURLs: []string{"http://x"}, Builder: "auto", Bootmgr: "auto", TFTPBlockSize: 16384, TFTPWindowSize: 16})
+	bootTree, _ := st.InsertTree(ctx, store.NewTree{Kind: store.TreeBootImage, Entries: []store.NewTreeEntry{{Path: "bootmgfw.efi", Fold: "bootmgfw.efi", SHA256: strings.Repeat("c", 64), Size: 1}}})
+	st.AdoptBootImageBuild(ctx, bi.ID, store.BootBuild{TreeID: bootTree, InputHash: strings.Repeat("e", 64), Inputs: json.RawMessage(`{}`),
+		BuiltWith: "wimlib", SelectedBootManager: json.RawMessage(`{"signer":"windows-uefi-ca-2023"}`), CanAddOSDrivers: &canAdd})
+
+	// OS driver group.
+	pkg, _, _ := st.CreateDriverImport(ctx, "nic", upload(strings.Repeat("d", 64)), "driverPackage.import")
+	dstg, _ := content.NewStaging("drv")
+	dstg.Add("PRO1000/Winx64/e1r.inf", strings.NewReader("[Version]"))
+	dstg.Add("PRO1000/Winx64/e1r.sys", strings.NewReader("sys"))
+	if _, err := dstg.Commit(ctx, store.TreeDriverPackage, func(ctx context.Context, tree string) error {
+		return st.CompleteDriverImport(ctx, pkg.ID, tree, nil, []store.NewDriverINF{{Path: "PRO1000/Winx64/e1r.inf", Class: "Net",
+			Role: "network", Architectures: []string{"x64"}, TargetOSVersions: []string{}, Signature: "whql", Enabled: true}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := st.CreateDriverGroup(ctx, store.DriverGroupInput{Name: "nic", PackageIDs: []string{pkg.ID}})
+
+	// Share credential secret + SMB target + ready image sync state.
+	hint := "netdeploy-smb"
+	credPlain := secrets.Credential{Username: "netdeploy-smb", Password: "s3cr3t-share-pw"}.Encode()
+	sec, err := vault.Create(ctx, "smb-read", "SMB read credential", string(api.SecretKindShareCredential), credPlain, &hint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shareDir := t.TempDir()
+	target, err := st.CreateSmbTarget(ctx, store.SmbTarget{
+		Name:               "Local SMB",
+		UNCPath:            `\\10.77.0.1\netdeploy-images`,
+		LocalPath:          &shareDir,
+		CredentialSecretID: &sec.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpsertSmbTargetImage(ctx, store.SmbTargetImage{
+		SmbTargetID: target.ID,
+		ImageID:     im.ID,
+		TreeID:      imgTreeID,
+		Status:      "ready",
+		SyncedAt:    &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ready SMB profile.
+	p, err := st.CreateProfile(ctx, store.ProfileInput{
+		Name:                 "Win11 SMB",
+		BootImageID:          bi.ID,
+		InstallImageID:       im.ID,
+		EditionIndex:         6,
+		InstallMethod:        "smb",
+		SMBTargetID:          &target.ID,
+		Identity:             json.RawMessage(`{"mode":"none"}`),
+		BootOrderAfterDeploy: "network-first",
+		OSDriverGroupIDs:     []string{g.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New("test", Deps{Store: st, Events: events.New(), Content: content, Vault: vault})
+	srv.agent.bootPrompt = func() settings.BootPrompt {
+		return settings.BootPrompt{RequirePassword: false, TimeoutSeconds: 30, ArmedCountdownSeconds: 10}
+	}
+	spec, _ := api.GetSwagger()
+	validate, _ := RequestValidator(spec)
+	mux := http.NewServeMux()
+	strictHandler := api.NewStrictHandlerWithOptions(srv, nil, api.StrictHTTPServerOptions{RequestErrorHandlerFunc: RequestError, ResponseErrorHandlerFunc: ResponseError})
+	api.HandlerWithOptions(strictHandler, api.StdHTTPServerOptions{BaseURL: "/api/v1", BaseRouter: mux, ErrorHandlerFunc: RequestError})
+	f := &agentFixture{t: t, ctx: ctx, st: st, srv: srv, h: Recover(WithRequestInfo(validate(mux))), content: content}
+
+	// Create client and arm deployment via POST /deployments.
+	c, err := st.CreateClient(ctx, store.ClientInput{MAC: "00:15:5d:00:85:09"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.call("POST", "/deployments", "", `{"clientId":"`+c.ID+`","profileId":"`+p.ID+`"}`)
+	if w.Code != 201 {
+		t.Fatalf("arm SMB deployment: %d %s", w.Code, w.Body)
+	}
+
+	// Check in -> armed.
+	w = f.call("POST", "/agent/check-in", "", identity)
+	ci := decode[api.AgentCheckInResult](t, w)
+	strict[wire.CheckInResult](t, w)
+	if w.Code != 200 || ci.State != "armed" || ci.Armed == nil {
+		t.Fatalf("check-in: %d %s", w.Code, w.Body)
+	}
+
+	// Fetch plan -> installMethod: smb, unattendDestination: setup-argument, smb block populated.
+	w = f.call("GET", "/agent/deployment", ci.Armed.Token, "")
+	if w.Code != 200 {
+		t.Fatalf("get plan: %d %s", w.Code, w.Body)
+	}
+	plan := decode[api.AgentDeploymentPlan](t, w)
+	strict[wire.Plan](t, w)
+	if plan.InstallMethod != api.InstallMethodSmb {
+		t.Errorf("installMethod: got %q, want %q", plan.InstallMethod, api.InstallMethodSmb)
+	}
+	if plan.UnattendDestination == nil || *plan.UnattendDestination != api.AgentDeploymentPlanUnattendDestinationSetupArgument {
+		t.Errorf("unattendDestination: got %v, want setup-argument", plan.UnattendDestination)
+	}
+	if plan.Image != nil {
+		t.Errorf("expected nil image in smb plan, got %+v", plan.Image)
+	}
+	if plan.Smb == nil {
+		t.Fatalf("expected smb block in plan, got nil")
+	}
+	wantSetup := "images/" + im.ID + "/setup.exe"
+	if plan.Smb.UncPath == nil || *plan.Smb.UncPath != `\\10.77.0.1\netdeploy-images` {
+		t.Errorf("smb.uncPath: %v", plan.Smb.UncPath)
+	}
+	if plan.Smb.Username == nil || *plan.Smb.Username != "netdeploy-smb" {
+		t.Errorf("smb.username: %v", plan.Smb.Username)
+	}
+	if plan.Smb.Password == nil || *plan.Smb.Password != "s3cr3t-share-pw" {
+		t.Errorf("smb.password: %v", plan.Smb.Password)
+	}
+	if plan.Smb.SetupPath == nil || *plan.Smb.SetupPath != wantSetup {
+		t.Errorf("smb.setupPath: got %v, want %q", plan.Smb.SetupPath, wantSetup)
+	}
+	if plan.BootManager != "windows-uefi-ca-2023" || plan.BootOrderAfterDeploy != "network-first" {
+		t.Errorf("boot settings: manager=%q order=%q", plan.BootManager, plan.BootOrderAfterDeploy)
+	}
+	if plan.OsDrivers == nil || len(*plan.OsDrivers) != 2 {
+		t.Errorf("osDrivers: %v", plan.OsDrivers)
+	}
+
+	// GET /agent/unattend?disk=2 renders DiskID="2" in windowsPE pass.
+	w = f.call("GET", "/agent/unattend?disk=2", ci.Armed.Token, "")
+	if w.Code != 200 {
+		t.Fatalf("get unattend: %d %s", w.Code, w.Body)
+	}
+	xmlBody := w.Body.String()
+	if !strings.Contains(xmlBody, `<DiskID>2</DiskID>`) {
+		t.Errorf("unattend missing <DiskID>2</DiskID>:\n%s", xmlBody)
+	}
+	if !strings.Contains(xmlBody, `<Value>6</Value>`) {
+		t.Errorf("unattend missing edition index <Value>6</Value>:\n%s", xmlBody)
 	}
 }

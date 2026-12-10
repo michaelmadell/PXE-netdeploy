@@ -5,15 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"net"
 	"os"
-	"path"
 	"path/filepath"
-	"strings"
-	"time"
 
-	"github.com/cloudsoda/go-smb2"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbclient"
 )
 
 // Destination types.
@@ -110,100 +105,51 @@ type UNC struct{ Server, Share, Dir string }
 
 // ParseUNC accepts \\server\share[\dir...] or //server/share[/dir...].
 func ParseUNC(p string) (UNC, error) {
-	s := strings.ReplaceAll(p, `\`, "/")
-	if !strings.HasPrefix(s, "//") {
-		return UNC{}, fmt.Errorf(`%q is not a UNC path (\\server\share\folder)`, p)
+	host, share, sub, err := smbclient.ParseUNC(p)
+	if err != nil {
+		return UNC{}, err
 	}
-	parts := strings.Split(strings.Trim(s[2:], "/"), "/")
-	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-		return UNC{}, fmt.Errorf(`%q needs a server and a share (\\server\share\folder)`, p)
-	}
-	for _, x := range parts {
-		if x == "" || x == "." || x == ".." {
-			return UNC{}, fmt.Errorf("%q has an empty or relative component", p)
-		}
-	}
-	return UNC{Server: parts[0], Share: parts[1], Dir: strings.Join(parts[2:], "/")}, nil
+	return UNC{Server: host, Share: share, Dir: sub}, nil
 }
 
 func (u UNC) String() string {
-	s := `\\` + u.Server + `\` + u.Share
-	if u.Dir != "" {
-		s += `\` + strings.ReplaceAll(u.Dir, "/", `\`)
-	}
-	return s
+	return smbclient.FormatUNC(u.Server, u.Share, u.Dir)
 }
 
 type smbDest struct {
-	unc     UNC
-	session *smb2.Session
-	share   *smb2.Share
+	share *smbclient.Share
 }
 
 func openSMB(ctx context.Context, p string, cred Credential) (Dest, error) {
-	u, err := ParseUNC(p)
+	sh, err := smbclient.Dial(ctx, p, &smbclient.Credential{Username: cred.Username, Password: cred.Password})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("backup: %w", err)
 	}
-	ini := &smb2.NTLMInitiator{User: cred.Username, Password: cred.Password}
-	if dom, user, ok := strings.Cut(cred.Username, `\`); ok {
-		ini.Domain, ini.User = dom, user
-	}
-	dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	host := u.Server
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		host = net.JoinHostPort(host, "445")
-	}
-	sess, err := (&smb2.Dialer{Initiator: ini}).Dial(dctx, host)
-	if err != nil {
-		return nil, fmt.Errorf("backup: connect to %s as %s: %w", u.Server, cred.Username, err)
-	}
-	sh, err := sess.Mount(u.Share)
-	if err != nil {
-		sess.Logoff()
-		return nil, fmt.Errorf("backup: open share %s: %w", u, err)
-	}
-	d := &smbDest{unc: u, session: sess, share: sh}
-	if u.Dir != "" {
-		if err := sh.MkdirAll(u.Dir, 0o755); err != nil {
-			d.Close()
-			return nil, fmt.Errorf("backup: create %s: %w", u, err)
+	if sh.Sub() != "" {
+		if err := sh.MkdirAll(""); err != nil {
+			_ = sh.Close()
+			return nil, fmt.Errorf("backup: create %s: %w", sh, err)
 		}
 	}
-	return d, nil
+	return &smbDest{share: sh}, nil
 }
 
-func (d *smbDest) String() string { return d.unc.String() }
-func (d *smbDest) abs(p string) string {
-	return strings.Trim(path.Join(d.unc.Dir, p), "/")
-}
-func (d *smbDest) MkdirAll(p string) error { return d.share.MkdirAll(d.abs(p), 0o755) }
-func (d *smbDest) Remove(p string) error   { return d.share.Remove(d.abs(p)) }
-func (d *smbDest) RemoveAll(p string) error {
-	err := d.share.RemoveAll(d.abs(p))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-func (d *smbDest) Rename(from, to string) error { return d.share.Rename(d.abs(from), d.abs(to)) }
-func (d *smbDest) Create(p string) (io.WriteCloser, error) {
-	return d.share.Create(d.abs(p))
-}
-func (d *smbDest) Open(p string) (io.ReadCloser, error) { return d.share.Open(d.abs(p)) }
+func (d *smbDest) String() string                      { return d.share.String() }
+func (d *smbDest) MkdirAll(p string) error             { return d.share.MkdirAll(p) }
+func (d *smbDest) Remove(p string) error               { return d.share.Remove(p) }
+func (d *smbDest) RemoveAll(p string) error            { return d.share.RemoveAll(p) }
+func (d *smbDest) Rename(from, to string) error        { return d.share.Rename(from, to) }
+func (d *smbDest) Create(p string) (io.WriteCloser, error) { return d.share.Create(p) }
+func (d *smbDest) Open(p string) (io.ReadCloser, error)    { return d.share.Open(p) }
 func (d *smbDest) ReadDir(p string) ([]Entry, error) {
-	fis, err := d.share.ReadDir(d.abs(p))
+	es, err := d.share.ReadDir(p)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Entry, 0, len(fis))
-	for _, fi := range fis {
-		out = append(out, Entry{Name: fi.Name(), Dir: fi.IsDir(), Size: fi.Size()})
+	out := make([]Entry, 0, len(es))
+	for _, e := range es {
+		out = append(out, Entry{Name: e.Name, Dir: e.Dir, Size: e.Size})
 	}
 	return out, nil
 }
-func (d *smbDest) Close() error {
-	d.share.Umount()
-	return d.session.Logoff()
-}
+func (d *smbDest) Close() error { return d.share.Close() }

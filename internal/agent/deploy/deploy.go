@@ -19,12 +19,19 @@ import (
 
 	"github.com/michaelmadell/pxe-netdeploy/internal/agent/client"
 	"github.com/michaelmadell/pxe-netdeploy/internal/agent/disk"
+	"github.com/michaelmadell/pxe-netdeploy/internal/agent/firmware"
 	"github.com/michaelmadell/pxe-netdeploy/internal/agent/wire"
 )
 
 // Runner runs a command and returns its combined output.
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) (string, error)
+}
+
+// RedactedRunner is an optional interface a Runner can implement to run a
+// command without logging sensitive arguments (such as SMB passwords).
+type RedactedRunner interface {
+	RunRedacted(ctx context.Context, secrets []string, name string, args ...string) (string, error)
 }
 
 // Exec runs real commands, logging each.
@@ -38,6 +45,21 @@ func (e Exec) Run(ctx context.Context, name string, args ...string) (string, err
 	if err != nil {
 		e.Log.Error("command failed", "cmd", name, "err", err, "output", tail(text, 20))
 		return text, fmt.Errorf("%s: %v: %s", name, err, tail(text, 8))
+	}
+	e.Log.Debug("command output", "cmd", name, "output", tail(text, 20))
+	return text, nil
+}
+
+// RunRedacted implements RedactedRunner: runs name with args while redacting
+// every secret from logs, output, and returned errors.
+func (e Exec) RunRedacted(ctx context.Context, secrets []string, name string, args ...string) (string, error) {
+	e.Log.Info("run", "cmd", redactSecrets(name+" "+strings.Join(args, " "), secrets))
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	text := redactSecrets(strings.TrimSpace(strings.ReplaceAll(string(out), "\r", "")), secrets)
+	if err != nil {
+		errMsg := redactSecrets(err.Error(), secrets)
+		e.Log.Error("command failed", "cmd", name, "err", errMsg, "output", tail(text, 20))
+		return text, fmt.Errorf("%s: %s: %s", name, errMsg, tail(text, 8))
 	}
 	e.Log.Debug("command output", "cmd", name, "output", tail(text, 20))
 	return text, nil
@@ -68,6 +90,8 @@ type Env struct {
 	Work string
 	// Drive maps a letter to its root, e.g. "W" → `W:\` (tests redirect it).
 	Drive func(letter string) string
+	// Firmware opens UEFI firmware variables (nil uses firmware.Open).
+	Firmware func() (firmware.Vars, error)
 	// Stop ends when the server cancels the deployment (ADR 0026): the
 	// command in progress finishes, nothing new starts, and the agent's own
 	// transfers stop at once. Nil: never.
@@ -117,6 +141,9 @@ func (e Env) drive(l string) string {
 
 // Install runs the plan on target.
 func Install(ctx context.Context, e Env, plan wire.Plan, target disk.Disk) error {
+	if plan.InstallMethod == "smb" {
+		return installSMB(ctx, e, plan, target)
+	}
 	if plan.InstallMethod != "agent" {
 		return fmt.Errorf("install method %q isn't supported by this agent", plan.InstallMethod)
 	}
@@ -205,11 +232,14 @@ func applyImage(ctx context.Context, e Env, plan wire.Plan, _ disk.Disk) error {
 }
 
 func addDrivers(ctx context.Context, e Env, plan wire.Plan, _ disk.Disk) error {
+	return addDriversTo(ctx, e, plan, e.drive(disk.WindowsLetter))
+}
+
+func addDriversTo(ctx context.Context, e Env, plan wire.Plan, w string) error {
 	if len(plan.OSDrivers) == 0 {
 		e.Report(wire.StageInjectingDrivers, 100, "No OS drivers")
 		return nil
 	}
-	w := e.drive(disk.WindowsLetter)
 	dir := filepath.Join(w, "netdeploy", "drivers")
 	for i, f := range plan.OSDrivers {
 		rel := filepath.FromSlash(path.Clean("/" + f.Path))[1:] // no escaping the folder

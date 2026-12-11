@@ -1,6 +1,7 @@
 package unattend
 
 import (
+	"encoding/xml"
 	"errors"
 	"strings"
 	"testing"
@@ -89,7 +90,7 @@ func TestCheckTemplate(t *testing.T) {
 		{"no accounts", strings.Replace(builtin, "{{- if .Identity.Accounts}}", "{{- if false}}", 1), []string{ModeLocal}, []string{"unattend_missing_account", "unattend_missing_account"}},
 		{"no autologon", strings.Replace(builtin, "{{- with .Identity.AutoLogon}}", "{{- with false}}", 1), []string{ModeLocal}, []string{"unattend_missing_autologon"}},
 		{"name ignored", strings.Replace(builtin, "{{if .ComputerName}}{{.ComputerName}}{{else}}*{{end}}", "*", 1), []string{ModeNone}, []string{"unattend_ignores_computer_name"}},
-		{"hard-coded arch", strings.Replace(builtin, `processorArchitecture="{{.Arch}}"`, `processorArchitecture="arm64"`, 1), []string{ModeNone}, []string{"unattend_architecture"}},
+		{"hard-coded arch", strings.Replace(builtin, `name="Microsoft-Windows-Shell-Setup" processorArchitecture="{{.Arch}}"`, `name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64"`, 1), []string{ModeNone}, []string{"unattend_architecture"}},
 		{"reserved", strings.Replace(builtin, "        </LocalAccounts>", "          <LocalAccount><Name>Administrator</Name></LocalAccount>\n        </LocalAccounts>", 1), []string{ModeLocal}, []string{"reserved_account_name"}},
 		{"encoding", strings.Replace(builtin, `encoding="utf-8"`, `encoding="utf-16"`, 1), []string{ModeNone}, []string{"unattend_encoding"}},
 		{"root", `<unattend><settings pass="specialize"/></unattend>`, []string{ModeNone}, []string{"unattend_root"}},
@@ -148,5 +149,44 @@ func TestPreviewMasksSecrets(t *testing.T) {
 				t.Errorf("%s: no mask:\n%s", c.label, b)
 			}
 		}
+	}
+}
+
+func TestCustomTemplateWithoutWindowsPERendersInSMBMode(t *testing.T) {
+	custom := `<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{{.Arch}}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>{{if .ComputerName}}{{.ComputerName}}{{else}}*{{end}}</ComputerName>
+      <TimeZone>{{.OS.TimeZone}}</TimeZone>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{{.Arch}}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>{{.Identity.HideEULA}}</HideEULAPage>
+      </OOBE>
+    </component>
+  </settings>
+</unattend>
+`
+	tpl := mustTemplate(t, custom, ModeNone)
+	p, err := Parse([]byte(`{"identity":{"mode":"none"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Render(p, Input{InstallMethod: "smb", DiskIndex: 2, EditionIndex: 3, Template: tpl})
+	if err != nil {
+		t.Fatalf("Render in smb mode without windowsPE: %v", err)
+	}
+	var doc any
+	if err := xml.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("invalid XML: %v\n%s", err, got)
+	}
+	if strings.Contains(string(got), "windowsPE") {
+		t.Errorf("unexpected windowsPE pass in custom template output:\n%s", got)
+	}
+	if !strings.Contains(string(got), `pass="specialize"`) || !strings.Contains(string(got), `pass="oobeSystem"`) {
+		t.Errorf("missing expected passes:\n%s", got)
 	}
 }

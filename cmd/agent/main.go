@@ -373,7 +373,16 @@ func (a *agent) deploy(ctx context.Context, token string, confirmed bool) error 
 		if wiped, perr = disk.PartitionGUIDs(target.Number); perr != nil {
 			a.log.Warn("read the target disk's partitions; stale boot entries stay", "err", perr)
 		}
-		env := deploy.Env{Client: a.client, Run: deploy.Exec{Log: a.log}, Log: a.log, Report: report, Work: a.dir, Stop: stopCtx}
+		env := deploy.Env{
+			Client:   a.client,
+			Run:      deploy.Exec{Log: a.log},
+			Log:      a.log,
+			Report:   report,
+			Work:     a.dir,
+			Wiped:    wiped,
+			AgentLog: filepath.Join(a.dir, "agent.log"),
+			Stop:     stopCtx,
+		}
 		err = deploy.Install(ctx, env, plan, target)
 	}
 	if stopCtx.Err() != nil || errors.Is(err, deploy.ErrCancelled) {
@@ -382,12 +391,15 @@ func (a *agent) deploy(ctx context.Context, token string, confirmed bool) error 
 	if err != nil {
 		a.log.Error("deployment failed", "err", err)
 		// Keep the agent's log with the applied image, if there is one, to
-		// read after the restart.
-		if _, serr := os.Stat(`W:\Windows\Temp`); serr == nil {
-			if cerr := deploy.CopyFile(filepath.Join(a.dir, "agent.log"), `W:\Windows\Temp\netdeploy-agent.log`); cerr != nil {
-				a.log.Warn("copy the agent log to the target disk", "err", cerr)
-			} else {
-				a.log.Info("the agent's log is on the target disk", "path", `W:\Windows\Temp\netdeploy-agent.log`)
+		// read after the restart. SMB mode copies agent.log onto its
+		// discovered Windows drive inside deploy.Install.
+		if plan.InstallMethod != "smb" {
+			if _, serr := os.Stat(`W:\Windows\Temp`); serr == nil {
+				if cerr := deploy.CopyFile(filepath.Join(a.dir, "agent.log"), `W:\Windows\Temp\netdeploy-agent.log`); cerr != nil {
+					a.log.Warn("copy the agent log to the target disk", "err", cerr)
+				} else {
+					a.log.Info("the agent's log is on the target disk", "path", `W:\Windows\Temp\netdeploy-agent.log`)
+				}
 			}
 		}
 		// Logs first: a finished deployment's token no longer takes them.
@@ -399,11 +411,15 @@ func (a *agent) deploy(ctx context.Context, token string, confirmed bool) error 
 	}
 
 	// Success: the boot order, then report, then reboot (ADR 0025): the
-	// boot order's outcome goes into the deployment's logs.
+	// boot order's outcome goes into the deployment's logs. SMB mode mounts
+	// its own temporary ESP, updates boot order + removes stale entries, and
+	// copies agent.log to the discovered Windows volume inside deploy.Install.
 	a.log.Info("deployment succeeded", "deployment_id", plan.DeploymentID)
-	a.setBootOrder(plan, wiped)
-	if err := deploy.CopyFile(filepath.Join(a.dir, "agent.log"), `W:\Windows\Temp\netdeploy-agent.log`); err != nil {
-		a.log.Warn("copy the agent log to the OS", "err", err)
+	if plan.InstallMethod != "smb" {
+		a.setBootOrder(plan, wiped)
+		if err := deploy.CopyFile(filepath.Join(a.dir, "agent.log"), `W:\Windows\Temp\netdeploy-agent.log`); err != nil {
+			a.log.Warn("copy the agent log to the OS", "err", err)
+		}
 	}
 	report(wire.StageRebooting, 100, "Done")
 	a.logs.flush()

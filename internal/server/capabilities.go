@@ -10,6 +10,7 @@ import (
 	"github.com/michaelmadell/pxe-netdeploy/internal/bootimage"
 	"github.com/michaelmadell/pxe-netdeploy/internal/drivers/archive"
 	"github.com/michaelmadell/pxe-netdeploy/internal/ipxe"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbhost"
 )
 
 // capsTTL bounds how stale GET /system/capabilities can be: tools are
@@ -30,6 +31,11 @@ func (s *Server) GetCapabilities(ctx context.Context, _ api.GetCapabilitiesReque
 	if s.caps.at.IsZero() || time.Since(s.caps.at) > capsTTL {
 		s.caps.caps = probeCapabilities(ctx, s.version, s.boot, "")
 		s.caps.caps.HttpBoot = httpBootCaps(s.ipxe)
+		probe := s.smbProbe
+		if probe == nil {
+			probe = smbhost.Probe
+		}
+		s.caps.caps.Smb = smbCaps(probe(s.dataDir))
 		p := s.privileges()
 		missing := append([]string{}, p.Missing...)
 		s.caps.caps.Privileges = &struct {
@@ -140,4 +146,32 @@ type httpBootFileT = struct {
 	Name         api.CapabilitiesHttpBootFilesName `json:"name"`
 	Sha256       string                            `json:"sha256"`
 	Size         int64                             `json:"size"`
+}
+
+func smbCaps(c smbhost.Capabilities) *api.SmbCapabilities {
+	addrs := make([]api.SmbHostAddress, 0, len(c.HostAddresses))
+	for _, a := range c.HostAddresses {
+		ha := api.SmbHostAddress{
+			Address:       a.Address,
+			InterfaceName: a.InterfaceName,
+		}
+		if a.NetworkCategory != "" {
+			cat := api.SmbHostAddressNetworkCategory(a.NetworkCategory)
+			ha.NetworkCategory = &cat
+		}
+		addrs = append(addrs, ha)
+	}
+	out := &api.SmbCapabilities{
+		CanAutoCreate: c.CanAutoCreate,
+		HostAddresses: addrs,
+	}
+	if c.AutoCreateReason != "" {
+		r := c.AutoCreateReason
+		out.AutoCreateReason = &r
+	}
+	if c.DefaultSharePath != "" {
+		p := c.DefaultSharePath
+		out.DefaultSharePath = &p
+	}
+	return out
 }

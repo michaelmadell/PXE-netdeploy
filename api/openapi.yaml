@@ -1471,6 +1471,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [items]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/SmbTarget" } }
         "401": { $ref: "#/components/responses/Problem" }
@@ -1493,6 +1494,39 @@ paths:
               schema: { $ref: "#/components/schemas/SmbTarget" }
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /smb-targets/auto-create:
+    post:
+      tags: [smb-targets]
+      operationId: autoCreateSmbTarget
+      summary: Create a Windows SMB share on this host and register it as an SMB target.
+      description: |
+        Windows-host-only (ADR 0037). Creates the share directory outside the private
+        data directory, creates or updates the local read-only account, creates the
+        Windows SMB share, enables the Domain/Private SMB-In firewall rule (optionally
+        switching a Public deployment NIC to Private), stores the `share-credential`
+        secret, and registers the managed `SmbTarget`. Returns `501` or `422`
+        (`code: unsupported_host`) on non-Windows or unprivileged hosts.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SmbTargetAutoCreateInput" }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmbTargetAutoCreateResult" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "501": { $ref: "#/components/responses/Problem" }
 
   /smb-targets/{smbTargetId}:
     parameters:
@@ -1517,11 +1551,14 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
         "412": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
     delete:
       tags: [smb-targets]
       operationId: deleteSmbTarget
       summary: Delete a specific SMB target.
+      description: "Fails with `409` (`code: smb_target_in_use`) if referenced by any profile."
       responses:
         "204": { description: Deleted. }
         "401": { $ref: "#/components/responses/Problem" }
@@ -1534,15 +1571,41 @@ paths:
     post:
       tags: [smb-targets]
       operationId: testSmbTarget
-      summary: Check the server can write to `localPath` and the share is reachable.
+      summary: Verify server write access and client read access to the SMB share.
+      description: |
+        Verifies server write/read/delete access (via `localPath` or remotely via
+        SMB2) and verifies client read access to `uncPath` using `credentialSecretId`.
       responses:
         "200":
           description: Result (check `ok`).
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ValidationResult" }
+              schema: { $ref: "#/components/schemas/SmbTargetTestResult" }
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
+
+  /smb-targets/{smbTargetId}/sync:
+    parameters:
+      - { name: smbTargetId, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [smb-targets]
+      operationId: syncSmbTarget
+      summary: Queue `smb.sync` jobs for one image or all images referenced by profiles using this target.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SmbTargetSyncInput" }
+      responses:
+        "202":
+          description: Sync jobs queued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmbTargetSyncResult" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
 
   # ---------------------------------------------------------------- secrets
   /secrets:
@@ -2275,6 +2338,16 @@ paths:
         profile names another; ADR 0026, 0027), rendered on each request from the
         snapshot, its variables and its secret copies; never stored. Only while the
         deployment is `running`. The plan's `unattendUrl` points here.
+      parameters:
+        - name: disk
+          in: query
+          required: false
+          description: |
+            Selected target disk index passed by the agent in `smb` mode so
+            `.DiskIndex` renders into the `windowsPE` pass (ADR 0037).
+          schema:
+            type: integer
+            minimum: 0
       responses:
         "200":
           description: The unattend file.
@@ -2844,6 +2917,31 @@ components:
             available: { type: boolean }
             tool: { type: string, nullable: true }
             reason: { type: string }
+        smb:
+          $ref: "#/components/schemas/SmbCapabilities"
+
+    SmbCapabilities:
+      type: object
+      description: Host capabilities for creating and configuring SMB shares (ADR 0037).
+      required: [canAutoCreate, hostAddresses]
+      properties:
+        canAutoCreate: { type: boolean }
+        autoCreateReason: { type: string }
+        defaultSharePath: { type: string }
+        hostAddresses:
+          type: array
+          items: { $ref: "#/components/schemas/SmbHostAddress" }
+
+    SmbHostAddress:
+      type: object
+      required: [address, interfaceName]
+      properties:
+        address: { type: string }
+        interfaceName: { type: string }
+        networkCategory:
+          type: string
+          enum: [domain, private, public]
+          description: Windows firewall network profile category for this interface, when known.
 
     HostInterface:
       type: object
@@ -3546,6 +3644,13 @@ components:
           description: |
             Without a profile: which mode's sample data to render (default: the
             template's first). With a profile it must be the profile's mode, or absent.
+        installMethod:
+          allOf:
+            - $ref: "#/components/schemas/InstallMethod"
+          description: |
+            Install method to preview (`agent` strips `windowsPE`; `smb` preserves it,
+            ADR 0037). Defaults to the profile's `installMethod` when `profileId` is
+            given, or `agent` otherwise.
         variables: { $ref: "#/components/schemas/Variables" }
 
     UnattendDraftRenderRequest:
@@ -4053,7 +4158,7 @@ components:
 
     JobKind:
       type: string
-      enum: [image.import, driverPackage.import, bootImage.build, system.backup]
+      enum: [image.import, driverPackage.import, bootImage.build, system.backup, smb.sync]
 
     Job:
       type: object
@@ -4094,26 +4199,107 @@ components:
     # ---------- smb
     SmbTargetInput:
       type: object
-      required: [name, uncPath, localPath]
+      required: [name, uncPath]
       properties:
         name: { type: string }
         uncPath: { type: string, description: 'As seen by clients, e.g. \\deploy01\images' }
-        localPath: { type: string, description: Where this server writes the share's content. }
+        localPath:
+          type: string
+          nullable: true
+          description: |
+            Local filesystem path where this server writes share content. When null,
+            the server writes remotely to `uncPath` over SMB2 (ADR 0037).
         credentialSecretId:
           type: string
           nullable: true
-          description: Secret of kind `share-credential` clients use to connect (ADR 0021). Null for none.
+          description: Secret of kind `share-credential` clients use to connect read-only (ADR 0021). Null for none.
+        writeCredentialSecretId:
+          type: string
+          nullable: true
+          description: |
+            Secret of kind `share-credential` used by the server when `localPath` is null
+            and writing requires a different account from `credentialSecretId`. Defaults
+            to `credentialSecretId` when omitted.
+
+    SmbSyncedImage:
+      type: object
+      required: [imageId, imageName, status]
+      properties:
+        imageId: { type: string }
+        imageName: { type: string }
+        status: { type: string, enum: [pending, syncing, ready, failed] }
+        syncedAt: { type: string, nullable: true, format: date-time }
+        jobId: { type: string, nullable: true }
+        error: { type: string, nullable: true }
 
     SmbTarget:
       allOf:
         - $ref: "#/components/schemas/Meta"
         - type: object
-          required: [name, uncPath, localPath]
+          required: [name, uncPath, managed, syncedImages]
           properties:
             name: { type: string }
             uncPath: { type: string }
-            localPath: { type: string }
+            localPath: { type: string, nullable: true }
             credentialSecretId: { type: string, nullable: true }
+            writeCredentialSecretId: { type: string, nullable: true }
+            managed:
+              type: boolean
+              readOnly: true
+              description: True if created by Windows auto-create or the Linux CLI helper.
+            syncedImages:
+              type: array
+              readOnly: true
+              items: { $ref: "#/components/schemas/SmbSyncedImage" }
+
+    SmbTargetAutoCreateInput:
+      type: object
+      required: [name, shareName, username, password]
+      properties:
+        name: { type: string }
+        shareName: { type: string }
+        localPath: { type: string, nullable: true }
+        hostAddress: { type: string, nullable: true }
+        username: { type: string }
+        password: { type: string, format: password }
+        setInterfacePrivate: { type: boolean }
+
+    SmbTargetAutoCreateResult:
+      type: object
+      required: [target, warnings]
+      properties:
+        target: { $ref: "#/components/schemas/SmbTarget" }
+        warnings:
+          type: array
+          items: { type: string }
+
+    SmbTargetSyncInput:
+      type: object
+      properties:
+        imageId:
+          type: string
+          nullable: true
+          description: Specific image to sync; omit to sync all images referenced by profiles using this target.
+
+    SmbTargetSyncResult:
+      type: object
+      required: [jobIds]
+      properties:
+        jobIds:
+          type: array
+          items: { type: string }
+
+    SmbTargetTestResult:
+      type: object
+      required: [ok, writeOk, clientReadOk, message]
+      properties:
+        ok: { type: boolean }
+        writeOk: { type: boolean }
+        clientReadOk: { type: boolean }
+        message: { type: string }
+        warnings:
+          type: array
+          items: { type: string }
 
     # ---------- settings
     BindFailure:
@@ -4657,12 +4843,13 @@ components:
 
     AgentDeploymentPlan:
       type: object
-      required: [deploymentId, installMethod, image, editionIndex, bootOrderAfterDeploy, bootManager]
+      required: [deploymentId, installMethod, editionIndex, bootOrderAfterDeploy, bootManager]
       properties:
         deploymentId: { type: string }
         installMethod: { $ref: "#/components/schemas/InstallMethod" }
         image:
           type: object
+          description: Present when `installMethod` is `agent`; omitted in `smb` mode.
           required: [contentUrl, sha256]
           properties:
             contentUrl: { type: string, description: "URL of install.wim/esd (agent mode): `/agent/files/{sha256}` on the content listener." }

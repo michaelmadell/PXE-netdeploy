@@ -18,8 +18,10 @@ UI and a documented REST API.
 
 - **Windows 11** over PXE (TFTP, Microsoft's boot manager directly) or UEFI
   HTTP(S) Boot (through Microsoft-signed iPXE). WinPE boot images built with
-  wimlib or DISM, with storage and network drivers; a deployment agent that
-  partitions, applies the image, adds OS drivers and sets the boot order.
+  wimlib or DISM, with storage and network drivers; deploy with the built-in
+  agent (DISM over HTTP) or native Windows Setup (`setup.exe`) from an SMB
+  share (with full `windowsPE` unattend pass support), plus OS drivers and
+  UEFI boot order control.
 - **Ubuntu Server** over UEFI HTTP(S) Boot, through the distribution's own
   signed shim: automatic installs (account, SSH keys, hostname pattern, disk
   layout, packages) from autoinstall templates, or the interactive installer.
@@ -62,8 +64,7 @@ walks through configuring the network and deploying the first machine.
   get no answer), and only Ubuntu: Debian and RHEL ISOs import but can't be
   deployed yet. Ubuntu's current shim is signed by Microsoft's 2011 UEFI CA
   only, so machines that trust only the 2023 CAs refuse it.
-- **Windows:** no Microsoft Entra/Autopilot join and no `setup.exe`/SMB
-  install method yet.
+- **Windows:** no Microsoft Entra/Autopilot join yet.
 - **Trusted network assumed:** the Ubuntu installer downloads its ISO,
   settings (with a password *hash*) and reports over plain HTTP, and the boot
   prompt password crosses the network in clear unless content HTTPS is on.

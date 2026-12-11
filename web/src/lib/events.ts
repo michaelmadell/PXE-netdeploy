@@ -29,7 +29,14 @@ const types: Event["type"][] = [
 ];
 
 /** Event types that can change what POST /profiles/{id}/validate finds. */
-const affectsValidation = new Set(["settings.updated", "bootImage.updated", "profile.updated", "client.updated", "driverPackage.updated"]);
+const affectsValidation = new Set([
+  "settings.updated",
+  "bootImage.updated",
+  "image.updated",
+  "profile.updated",
+  "client.updated",
+  "driverPackage.updated",
+]);
 
 function handle(qc: QueryClient, ev: Event) {
   if (affectsValidation.has(ev.type)) void qc.invalidateQueries({ queryKey: ["profile-validation"] });
@@ -48,6 +55,7 @@ function handle(qc: QueryClient, ev: Event) {
       break;
     case "image.updated":
       void qc.invalidateQueries({ queryKey: ["images"] });
+      void qc.invalidateQueries({ queryKey: ["smb-targets"] });
       break;
     case "bootImage.updated":
       void qc.invalidateQueries({ queryKey: ["boot-images"] });
@@ -94,6 +102,8 @@ function jobUpdated(qc: QueryClient, ev: Event) {
   if (!patched) {
     void qc.invalidateQueries({ queryKey: ["jobs"] });
     void qc.invalidateQueries({ queryKey: ["images"] });
+    void qc.invalidateQueries({ queryKey: ["smb-targets"] });
+    void qc.invalidateQueries({ queryKey: ["profile-validation"] });
     void qc.invalidateQueries({ queryKey: ["boot-images"] });
     void qc.invalidateQueries({ queryKey: ["driver-packages"] });
     void qc.invalidateQueries({ queryKey: ["driver-package"] });

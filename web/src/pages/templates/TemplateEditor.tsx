@@ -303,14 +303,20 @@ function Preview({ draft, onGoToTemplateLine }: { draft: TemplateInput; onGoToTe
   const [profileId, setProfileId] = useState("");
   const [clientId, setClientId] = useState("");
   const [mode, setMode] = useState<Mode | "">("");
+  const [installMethod, setInstallMethod] = useState<Schemas["InstallMethod"]>("agent");
   const clients = useClients(profileId ? { profileId } : {});
   const output = useRef<CodeEditorHandle>(null);
 
   const auto = formatOf(draft) === "autoinstall";
   const sampleMode = (mode && draft.identityModes.includes(mode) ? mode : draft.identityModes[0]) as Mode | undefined;
   const ctx = useMemo(
-    () => (profileId ? { profileId, clientId: clientId || undefined } : auto ? {} : { identityMode: sampleMode }),
-    [profileId, clientId, sampleMode, auto],
+    () =>
+      profileId
+        ? { profileId, clientId: clientId || undefined, installMethod: auto ? undefined : installMethod }
+        : auto
+          ? {}
+          : { identityMode: sampleMode, installMethod },
+    [profileId, clientId, sampleMode, auto, installMethod],
   );
   // Debounce the serialised draft: the object itself is new on every render.
   const json = JSON.stringify(draft);
@@ -335,8 +341,11 @@ function Preview({ draft, onGoToTemplateLine }: { draft: TemplateInput; onGoToTe
                 {...p}
                 value={profileId}
                 onChange={(e) => {
-                  setProfileId(e.target.value);
+                  const nextId = e.target.value;
+                  setProfileId(nextId);
                   setClientId("");
+                  const pr = profiles.data?.items.find((x) => x.id === nextId);
+                  if (pr?.installMethod) setInstallMethod(pr.installMethod);
                 }}
               >
                 <option value="">Sample data</option>
@@ -370,6 +379,19 @@ function Preview({ draft, onGoToTemplateLine }: { draft: TemplateInput; onGoToTe
                       {modeText[m]}
                     </option>
                   ))}
+                </Select>
+              )}
+            </Field>
+          )}
+          {!auto && (
+            <Field
+              label="Install method"
+              hint={installMethod === "smb" ? "Keeps the windowsPE pass for setup.exe." : "Strips the windowsPE pass for agent (DISM) installs."}
+            >
+              {(p) => (
+                <Select {...p} value={installMethod} onChange={(e) => setInstallMethod(e.target.value as Schemas["InstallMethod"])}>
+                  <option value="agent">Agent (DISM over HTTP)</option>
+                  <option value="smb">SMB (setup.exe)</option>
                 </Select>
               )}
             </Field>

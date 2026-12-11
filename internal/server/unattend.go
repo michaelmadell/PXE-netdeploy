@@ -146,6 +146,14 @@ func snapshotInstallMethod(snap json.RawMessage) string {
 	return p.InstallMethod
 }
 
+func snapshotEditionIndex(snap json.RawMessage) int {
+	var p struct {
+		EditionIndex int `json:"editionIndex"`
+	}
+	json.Unmarshal(snap, &p)
+	return p.EditionIndex
+}
+
 func clientData(c store.Client) unattend.ClientData {
 	return unattend.ClientData{ID: c.ID, MAC: c.MAC, Serial: ptrOr(c.Serial, ""), SMBIOSUUID: ptrOr(c.SMBIOSUUID, ""), Hostname: ptrOr(c.Hostname, "")}
 }
@@ -359,7 +367,7 @@ func (s *Server) RenderUnattendDraft(ctx context.Context, req api.RenderUnattend
 	}
 	b := req.Body
 	spec := inputSpec(templateInput(b.Template))
-	res, prob, err := s.preview(ctx, spec, api.UnattendRenderRequest{ProfileId: b.ProfileId, ClientId: b.ClientId, IdentityMode: b.IdentityMode, Variables: b.Variables}, true)
+	res, prob, err := s.preview(ctx, spec, api.UnattendRenderRequest{ProfileId: b.ProfileId, ClientId: b.ClientId, IdentityMode: b.IdentityMode, InstallMethod: b.InstallMethod, Variables: b.Variables}, true)
 	switch {
 	case err != nil:
 		return nil, err
@@ -449,8 +457,11 @@ func (s *Server) preview(ctx context.Context, spec unattend.TemplateSpec, req ap
 				Message: fmt.Sprintf("Variable %q has no value (the template requires it); previewed as sample-%s.", k, k)})
 			vars[k] = "sample-" + k
 		}
-		in = unattend.Input{Arch: s.imageArch(ctx, sp.InstallImageID), InstallMethod: sp.InstallMethod, Masked: true,
+		in = unattend.Input{Arch: s.imageArch(ctx, sp.InstallImageID), InstallMethod: sp.InstallMethod, EditionIndex: sp.EditionIndex, Masked: true,
 			Client: client, ProfileID: sp.ID, DeploymentID: "preview", Variables: vars, Template: tpl}
+		if req.InstallMethod != nil && *req.InstallMethod != "" {
+			in.InstallMethod = string(*req.InstallMethod)
+		}
 		if pat := p.OS.ComputerNamePattern; pat != nil && *pat != "" {
 			name, err := unattend.RenderName(*pat, unattend.NameData{Client: unattend.NameClient{Serial: client.Serial, MAC: client.MAC,
 				SMBIOSUUID: client.SMBIOSUUID, Hostname: client.Hostname}, Variables: unattend.MergeVariables(p.Variables, clientVars)})
@@ -477,6 +488,9 @@ func (s *Server) preview(ctx context.Context, spec unattend.TemplateSpec, req ap
 		p = sample
 		in = unattend.SampleInput(tpl, unattend.MergeVariables(unattend.SampleVariables(spec), clientVars, extra))
 		in.Client = client
+		if req.InstallMethod != nil && *req.InstallMethod != "" {
+			in.InstallMethod = string(*req.InstallMethod)
+		}
 	}
 	d, err := unattend.Prepare(p, in)
 	if err != nil {

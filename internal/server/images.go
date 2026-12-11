@@ -152,6 +152,17 @@ func (s *Server) UpdateImage(ctx context.Context, req api.UpdateImageRequestObje
 // DeleteImage implements DELETE /images/{imageId}. The files are reclaimed
 // by a content store sweep before it returns.
 func (s *Server) DeleteImage(ctx context.Context, req api.DeleteImageRequestObject) (api.DeleteImageResponseObject, error) {
+	// Capture SMB targets that currently have this image synced before deleting
+	// the image row (which cascades smb_target_images).
+	var smbTargetIDs []string
+	if targets, err := s.store.ListSmbTargets(ctx); err == nil {
+		for _, t := range targets {
+			if _, err := s.store.SmbTargetImage(ctx, t.ID, req.ImageId); err == nil {
+				smbTargetIDs = append(smbTargetIDs, t.ID)
+			}
+		}
+	}
+
 	err := s.store.DeleteImage(ctx, req.ImageId)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -165,6 +176,23 @@ func (s *Server) DeleteImage(ctx context.Context, req api.DeleteImageRequestObje
 	case err != nil:
 		return nil, err
 	}
+
+	if extra, err := s.store.DeleteSmbTargetImagesByImage(context.WithoutCancel(ctx), req.ImageId); err != nil {
+		slog.Warn("delete smb_target_images after image delete", "image_id", req.ImageId, "err", err)
+	} else {
+		seen := map[string]bool{}
+		for _, id := range smbTargetIDs {
+			seen[id] = true
+		}
+		for _, r := range extra {
+			if !seen[r.SmbTargetID] {
+				smbTargetIDs = append(smbTargetIDs, r.SmbTargetID)
+				seen[r.SmbTargetID] = true
+			}
+		}
+	}
+	s.cleanupSmbTargetImages(ctx, req.ImageId, smbTargetIDs)
+
 	s.events.Publish(events.Event{Type: events.ImageUpdated, ResourceID: req.ImageId, Data: map[string]any{"change": "deleted"}})
 	if s.content != nil {
 		// Reclaim the files now; a failure here only delays it to the next

@@ -947,6 +947,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/smb-targets/auto-create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a Windows SMB share on this host and register it as an SMB target.
+         * @description Windows-host-only (ADR 0037). Creates the share directory outside the private
+         *     data directory, creates or updates the local read-only account, creates the
+         *     Windows SMB share, enables the Domain/Private SMB-In firewall rule (optionally
+         *     switching a Public deployment NIC to Private), stores the `share-credential`
+         *     secret, and registers the managed `SmbTarget`. Returns `501` or `422`
+         *     (`code: unsupported_host`) on non-Windows or unprivileged hosts.
+         */
+        post: operations["autoCreateSmbTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/smb-targets/{smbTargetId}": {
         parameters: {
             query?: never;
@@ -960,7 +985,10 @@ export interface paths {
         /** Replace a specific SMB target. */
         put: operations["replaceSmbTarget"];
         post?: never;
-        /** Delete a specific SMB target. */
+        /**
+         * Delete a specific SMB target.
+         * @description Fails with `409` (`code: smb_target_in_use`) if referenced by any profile.
+         */
         delete: operations["deleteSmbTarget"];
         options?: never;
         head?: never;
@@ -978,8 +1006,31 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Check the server can write to `localPath` and the share is reachable. */
+        /**
+         * Verify server write access and client read access to the SMB share.
+         * @description Verifies server write/read/delete access (via `localPath` or remotely via
+         *     SMB2) and verifies client read access to `uncPath` using `credentialSecretId`.
+         */
         post: operations["testSmbTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/smb-targets/{smbTargetId}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                smbTargetId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queue `smb.sync` jobs for one image or all images referenced by profiles using this target. */
+        post: operations["syncSmbTarget"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1937,6 +1988,23 @@ export interface components {
                 tool?: string | null;
                 reason?: string;
             };
+            smb?: components["schemas"]["SmbCapabilities"];
+        };
+        /** @description Host capabilities for creating and configuring SMB shares (ADR 0037). */
+        SmbCapabilities: {
+            canAutoCreate: boolean;
+            autoCreateReason?: string;
+            defaultSharePath?: string;
+            hostAddresses: components["schemas"]["SmbHostAddress"][];
+        };
+        SmbHostAddress: {
+            address: string;
+            interfaceName: string;
+            /**
+             * @description Windows firewall network profile category for this interface, when known.
+             * @enum {string}
+             */
+            networkCategory?: "domain" | "private" | "public";
         };
         /** @description A network interface of the server's machine. */
         HostInterface: {
@@ -2484,6 +2552,12 @@ export interface components {
              *     template's first). With a profile it must be the profile's mode, or absent.
              */
             identityMode?: components["schemas"]["IdentityMode"];
+            /**
+             * @description Install method to preview (`agent` strips `windowsPE`; `smb` preserves it,
+             *     ADR 0037). Defaults to the profile's `installMethod` when `profileId` is
+             *     given, or `agent` otherwise.
+             */
+            installMethod?: components["schemas"]["InstallMethod"];
             variables?: components["schemas"]["Variables"];
         };
         UnattendDraftRenderRequest: components["schemas"]["UnattendRenderRequest"] & {
@@ -2906,7 +2980,7 @@ export interface components {
         /** @enum {string} */
         JobStatus: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         /** @enum {string} */
-        JobKind: "image.import" | "driverPackage.import" | "bootImage.build" | "system.backup";
+        JobKind: "image.import" | "driverPackage.import" | "bootImage.build" | "system.backup" | "smb.sync";
         /**
          * @description Background work (ADR 0016). Jobs queue and run in order: boot image builds
          *     one at a time, imports two at a time, backups one at a time on their own
@@ -2946,16 +3020,67 @@ export interface components {
             name: string;
             /** @description As seen by clients, e.g. \\deploy01\images */
             uncPath: string;
-            /** @description Where this server writes the share's content. */
-            localPath: string;
-            /** @description Secret of kind `share-credential` clients use to connect (ADR 0021). Null for none. */
+            /**
+             * @description Local filesystem path where this server writes share content. When null,
+             *     the server writes remotely to `uncPath` over SMB2 (ADR 0037).
+             */
+            localPath?: string | null;
+            /** @description Secret of kind `share-credential` clients use to connect read-only (ADR 0021). Null for none. */
             credentialSecretId?: string | null;
+            /**
+             * @description Secret of kind `share-credential` used by the server when `localPath` is null
+             *     and writing requires a different account from `credentialSecretId`. Defaults
+             *     to `credentialSecretId` when omitted.
+             */
+            writeCredentialSecretId?: string | null;
+        };
+        SmbSyncedImage: {
+            imageId: string;
+            imageName: string;
+            /** @enum {string} */
+            status: "pending" | "syncing" | "ready" | "failed";
+            /** Format: date-time */
+            syncedAt?: string | null;
+            jobId?: string | null;
+            error?: string | null;
         };
         SmbTarget: components["schemas"]["Meta"] & {
             name: string;
             uncPath: string;
-            localPath: string;
+            localPath?: string | null;
             credentialSecretId?: string | null;
+            writeCredentialSecretId?: string | null;
+            /** @description True if created by Windows auto-create or the Linux CLI helper. */
+            readonly managed: boolean;
+            readonly syncedImages: components["schemas"]["SmbSyncedImage"][];
+        };
+        SmbTargetAutoCreateInput: {
+            name: string;
+            shareName: string;
+            localPath?: string | null;
+            hostAddress?: string | null;
+            username: string;
+            /** Format: password */
+            password: string;
+            setInterfacePrivate?: boolean;
+        };
+        SmbTargetAutoCreateResult: {
+            target: components["schemas"]["SmbTarget"];
+            warnings: string[];
+        };
+        SmbTargetSyncInput: {
+            /** @description Specific image to sync; omit to sync all images referenced by profiles using this target. */
+            imageId?: string | null;
+        };
+        SmbTargetSyncResult: {
+            jobIds: string[];
+        };
+        SmbTargetTestResult: {
+            ok: boolean;
+            writeOk: boolean;
+            clientReadOk: boolean;
+            message: string;
+            warnings?: string[];
         };
         BindFailure: {
             interface: string;
@@ -3439,7 +3564,8 @@ export interface components {
         AgentDeploymentPlan: {
             deploymentId: string;
             installMethod: components["schemas"]["InstallMethod"];
-            image: {
+            /** @description Present when `installMethod` is `agent`; omitted in `smb` mode. */
+            image?: {
                 /** @description URL of install.wim/esd (agent mode): `/agent/files/{sha256}` on the content listener. */
                 contentUrl: string;
                 sha256: string;
@@ -5208,7 +5334,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["SmbTarget"][];
+                        items: components["schemas"]["SmbTarget"][];
                     };
                 };
             };
@@ -5241,6 +5367,39 @@ export interface operations {
             };
             400: components["responses"]["Problem"];
             401: components["responses"]["Problem"];
+            409: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+        };
+    };
+    autoCreateSmbTarget: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SmbTargetAutoCreateInput"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmbTargetAutoCreateResult"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            409: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+            501: components["responses"]["Problem"];
         };
     };
     replaceSmbTarget: {
@@ -5272,7 +5431,9 @@ export interface operations {
             400: components["responses"]["Problem"];
             401: components["responses"]["Problem"];
             404: components["responses"]["Problem"];
+            409: components["responses"]["Problem"];
             412: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
         };
     };
     deleteSmbTarget: {
@@ -5315,11 +5476,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ValidationResult"];
+                    "application/json": components["schemas"]["SmbTargetTestResult"];
                 };
             };
             401: components["responses"]["Problem"];
             404: components["responses"]["Problem"];
+        };
+    };
+    syncSmbTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                smbTargetId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SmbTargetSyncInput"];
+            };
+        };
+        responses: {
+            /** @description Sync jobs queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmbTargetSyncResult"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
         };
     };
     listSecrets: {
@@ -6142,7 +6333,13 @@ export interface operations {
     };
     agentGetUnattend: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Selected target disk index passed by the agent in `smb` mode so
+                 *     `.DiskIndex` renders into the `windowsPE` pass (ADR 0037).
+                 */
+                disk?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;

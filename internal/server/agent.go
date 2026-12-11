@@ -23,6 +23,7 @@ import (
 	"github.com/michaelmadell/pxe-netdeploy/internal/cas"
 	"github.com/michaelmadell/pxe-netdeploy/internal/events"
 	"github.com/michaelmadell/pxe-netdeploy/internal/settings"
+	"github.com/michaelmadell/pxe-netdeploy/internal/smbtarget"
 	"github.com/michaelmadell/pxe-netdeploy/internal/store"
 	"github.com/michaelmadell/pxe-netdeploy/internal/unattend"
 )
@@ -533,7 +534,7 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 	if snap.Kind != nil && *snap.Kind == api.ProfileKindLinux {
 		return api.AgentDeploymentPlan{}, nil, fmt.Errorf("profile %q is a Linux profile: the WinPE agent can't deploy it", snap.Name)
 	}
-	if snap.InstallMethod == nil || *snap.InstallMethod != api.InstallMethodAgent || snap.EditionIndex == nil || snap.BootImageId == nil {
+	if snap.InstallMethod == nil || (*snap.InstallMethod != api.InstallMethodAgent && *snap.InstallMethod != api.InstallMethodSmb) || snap.EditionIndex == nil || snap.BootImageId == nil {
 		return api.AgentDeploymentPlan{}, nil, fmt.Errorf("install method %v isn't supported yet", snap.InstallMethod)
 	}
 	im, err := s.store.Image(ctx, snap.InstallImageId)
@@ -544,27 +545,80 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 		return api.AgentDeploymentPlan{}, nil, fmt.Errorf("install image %q isn't ready", im.Name)
 	}
 	var files []string
-	var image *store.TreeEntry
-	for _, name := range []string{"sources/install.wim", "sources/install.esd"} {
-		if e, err := s.store.LookupTreeEntry(ctx, *im.TreeID, cas.Fold(name)); err == nil {
-			image = &e
-			break
-		}
-	}
-	if image == nil {
-		return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q has no sources/install.wim or install.esd (split images aren't supported)", im.Name)
-	}
-	files = append(files, image.SHA256)
-	size := int(image.Size)
 
 	plan := api.AgentDeploymentPlan{
-		DeploymentId: d.ID, InstallMethod: api.InstallMethodAgent, EditionIndex: *snap.EditionIndex,
+		DeploymentId: d.ID, InstallMethod: *snap.InstallMethod, EditionIndex: *snap.EditionIndex,
 		BootOrderAfterDeploy: api.AgentDeploymentPlanBootOrderAfterDeploy("disk-first"),
 		BootManager:          api.AgentDeploymentPlanBootManager("windows-pca-2011"),
 	}
-	// ?name= tells the agent the file's name (DISM goes by .wim or .esd).
-	plan.Image.ContentUrl = agentFileURL(image.SHA256) + "?name=" + path.Base(image.Path)
-	plan.Image.Sha256, plan.Image.SizeBytes = image.SHA256, &size
+	dest := api.AgentDeploymentPlanUnattendDestinationPanther
+
+	switch *snap.InstallMethod {
+	case api.InstallMethodAgent:
+		var image *store.TreeEntry
+		for _, name := range []string{"sources/install.wim", "sources/install.esd"} {
+			if e, err := s.store.LookupTreeEntry(ctx, *im.TreeID, cas.Fold(name)); err == nil {
+				image = &e
+				break
+			}
+		}
+		if image == nil {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q has no sources/install.wim or install.esd (split images aren't supported)", im.Name)
+		}
+		files = append(files, image.SHA256)
+		size := int(image.Size)
+		// ?name= tells the agent the file's name (DISM goes by .wim or .esd).
+		plan.Image = &struct {
+			ContentUrl string `json:"contentUrl"`
+			Sha256     string `json:"sha256"`
+			SizeBytes  *int   `json:"sizeBytes,omitempty"`
+		}{
+			ContentUrl: agentFileURL(image.SHA256) + "?name=" + path.Base(image.Path),
+			Sha256:     image.SHA256,
+			SizeBytes:  &size,
+		}
+	case api.InstallMethodSmb:
+		if snap.SmbTargetId == nil || strings.TrimSpace(*snap.SmbTargetId) == "" {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("profile %q has no smbTargetId", snap.Name)
+		}
+		target, err := s.store.SmbTarget(ctx, *snap.SmbTargetId)
+		if err != nil {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("smb target %s: %w", *snap.SmbTargetId, err)
+		}
+		row, err := s.store.SmbTargetImage(ctx, target.ID, im.ID)
+		if err != nil {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q is not synced to SMB target %q", im.Name, target.Name)
+		}
+		if row.Status != "ready" || (row.TreeID != "" && row.TreeID != *im.TreeID) {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q is not ready on SMB target %q (status: %s)", im.Name, target.Name, row.Status)
+		}
+		entries, err := s.store.TreeEntries(ctx, *im.TreeID)
+		if err != nil {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q tree: %w", im.Name, err)
+		}
+		relSetup, ok := smbtarget.FindSetupPath(entries)
+		if !ok {
+			return api.AgentDeploymentPlan{}, nil, fmt.Errorf("image %q does not contain setup.exe or sources/setup.exe", im.Name)
+		}
+		setupPath := path.Join("images", im.ID, relSetup)
+		// Validate/decrypt share credentials now so broken secrets fail fast,
+		// but never persist plaintext credentials in deployments.plan; they
+		// are injected on demand in AgentGetDeployment.
+		if _, _, err := s.smbTargetReadCredential(ctx, target); err != nil {
+			return api.AgentDeploymentPlan{}, nil, err
+		}
+		unc := target.UNCPath
+		plan.Smb = &struct {
+			Password  *string `json:"password"`
+			SetupPath *string `json:"setupPath,omitempty"`
+			UncPath   *string `json:"uncPath,omitempty"`
+			Username  *string `json:"username"`
+		}{
+			UncPath:   &unc,
+			SetupPath: &setupPath,
+		}
+		dest = api.AgentDeploymentPlanUnattendDestinationSetupArgument
+	}
 	if snap.BootOrderAfterDeploy != nil {
 		plan.BootOrderAfterDeploy = api.AgentDeploymentPlanBootOrderAfterDeploy(*snap.BootOrderAfterDeploy)
 	}
@@ -628,7 +682,6 @@ func (s *Server) buildPlan(ctx context.Context, d store.Deployment) (api.AgentDe
 
 	// The built-in unattend and identity files (ADR 0026).
 	u := apiBase + "/agent/unattend"
-	dest := api.AgentDeploymentPlanUnattendDestinationPanther
 	plan.UnattendUrl, plan.UnattendDestination = &u, &dest
 	return plan, files, nil
 }
@@ -667,7 +720,7 @@ func (s *Server) deploymentSecretValues(ctx context.Context, id string) (map[str
 
 // AgentGetUnattend implements GET /agent/unattend: rendered on each
 // request, never stored (ADR 0026).
-func (s *Server) AgentGetUnattend(ctx context.Context, _ api.AgentGetUnattendRequestObject) (api.AgentGetUnattendResponseObject, error) {
+func (s *Server) AgentGetUnattend(ctx context.Context, req api.AgentGetUnattendRequestObject) (api.AgentGetUnattendResponseObject, error) {
 	t, ok, err := s.deploymentToken(ctx, false)
 	if err != nil {
 		return nil, err
@@ -695,8 +748,16 @@ func (s *Server) AgentGetUnattend(ctx context.Context, _ api.AgentGetUnattendReq
 	if err != nil {
 		return nil, err
 	}
-	in := unattend.Input{Arch: s.unattendArch(ctx, d), InstallMethod: snapshotInstallMethod(d.ProfileSnapshot), ComputerName: d.ComputerName,
-		Secrets: map[string][]byte{}, Client: clientData(c), ProfileID: d.ProfileID, DeploymentID: d.ID, Variables: d.Variables, Template: tpl}
+	var diskIndex int
+	if req.Params.Disk != nil && *req.Params.Disk >= 0 {
+		diskIndex = *req.Params.Disk
+	}
+	in := unattend.Input{
+		Arch: s.unattendArch(ctx, d), InstallMethod: snapshotInstallMethod(d.ProfileSnapshot),
+		DiskIndex: diskIndex, EditionIndex: snapshotEditionIndex(d.ProfileSnapshot),
+		ComputerName: d.ComputerName, Secrets: map[string][]byte{}, Client: clientData(c),
+		ProfileID: d.ProfileID, DeploymentID: d.ID, Variables: d.Variables, Template: tpl,
+	}
 	for id, v := range values {
 		in.Secrets[id] = v.value
 		if v.kind == "odj-blob" {
@@ -773,6 +834,23 @@ func (s *Server) deploymentToken(ctx context.Context, allowCancelled bool) (stor
 	return t, err == nil, err
 }
 
+// smbTargetReadCredential decrypts an SMB target's client read credential
+// (share-credential secret) on demand without persisting or logging plaintext.
+func (s *Server) smbTargetReadCredential(ctx context.Context, target store.SmbTarget) (username, password *string, err error) {
+	if target.CredentialSecretID == nil || *target.CredentialSecretID == "" {
+		return nil, nil, nil
+	}
+	if s.vault == nil {
+		return nil, nil, errors.New("secrets vault is unavailable")
+	}
+	c, err := s.vault.Credential(ctx, *target.CredentialSecretID, string(api.SecretKindShareCredential))
+	if err != nil {
+		return nil, nil, fmt.Errorf("smb target %q credential: %w", target.Name, err)
+	}
+	u, pw := c.Username, c.Password
+	return &u, &pw, nil
+}
+
 // AgentGetDeployment implements GET /agent/deployment.
 func (s *Server) AgentGetDeployment(ctx context.Context, _ api.AgentGetDeploymentRequestObject) (api.AgentGetDeploymentResponseObject, error) {
 	t, ok, err := s.deploymentToken(ctx, false)
@@ -789,6 +867,29 @@ func (s *Server) AgentGetDeployment(ctx context.Context, _ api.AgentGetDeploymen
 	var plan api.AgentDeploymentPlan
 	if err := json.Unmarshal(raw, &plan); err != nil {
 		return nil, err
+	}
+	if plan.InstallMethod == api.InstallMethodSmb && plan.Smb != nil {
+		d, err := s.store.Deployment(ctx, *t.DeploymentID)
+		if err != nil {
+			return nil, err
+		}
+		var snap struct {
+			SmbTargetID *string `json:"smbTargetId"`
+		}
+		if err := json.Unmarshal(d.ProfileSnapshot, &snap); err != nil {
+			return nil, fmt.Errorf("profile snapshot: %w", err)
+		}
+		if snap.SmbTargetID != nil && strings.TrimSpace(*snap.SmbTargetID) != "" {
+			target, err := s.store.SmbTarget(ctx, *snap.SmbTargetID)
+			if err != nil {
+				return nil, fmt.Errorf("smb target %s: %w", *snap.SmbTargetID, err)
+			}
+			username, password, err := s.smbTargetReadCredential(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			plan.Smb.Username, plan.Smb.Password = username, password
+		}
 	}
 	return api.AgentGetDeployment200JSONResponse(plan), nil
 }

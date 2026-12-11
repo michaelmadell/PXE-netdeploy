@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -374,4 +375,20 @@ func (c *Client) Get(ctx context.Context, u string) ([]byte, error) {
 		return nil, problem(resp, b)
 	}
 	return b, nil
+}
+
+// GetUnattend fetches the unattend URL, attaching ?disk=<N> when diskIndex is
+// non-nil (used in smb mode so the server renders .DiskIndex).
+func (c *Client) GetUnattend(ctx context.Context, u string, diskIndex *int) ([]byte, error) {
+	if diskIndex != nil {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			return nil, fmt.Errorf("parse unattend URL: %w", err)
+		}
+		q := parsed.Query()
+		q.Set("disk", strconv.Itoa(*diskIndex))
+		parsed.RawQuery = q.Encode()
+		u = parsed.String()
+	}
+	return c.Get(ctx, u)
 }

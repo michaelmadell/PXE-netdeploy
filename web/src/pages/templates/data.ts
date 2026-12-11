@@ -109,7 +109,12 @@ export function useDebounced<T>(value: T, ms: number): T {
   return v;
 }
 
-export type PreviewContext = { profileId?: string; clientId?: string; identityMode?: Mode };
+export type PreviewContext = {
+  profileId?: string;
+  clientId?: string;
+  identityMode?: Mode;
+  installMethod?: Schemas["InstallMethod"];
+};
 
 /** Renders a draft (saved or not) with secrets as ********, re-run as the draft changes (debounced by the caller). */
 export function usePreview(draft: TemplateInput, ctx: PreviewContext, enabled: boolean) {
@@ -126,6 +131,7 @@ export function usePreview(draft: TemplateInput, ctx: PreviewContext, enabled: b
             profileId: ctx.profileId ?? null,
             clientId: ctx.clientId ?? null,
             ...(ctx.profileId ? {} : { identityMode: ctx.identityMode }),
+            ...(ctx.installMethod ? { installMethod: ctx.installMethod } : {}),
           },
         }),
       ),
